@@ -123,15 +123,23 @@ def build_transition_actions(cleared_rec: dict, next_floor: int, lib_path: Path)
     e1.start()
 
     acts: list[int] = []
+    is_boss_next = ((next_floor % 10) == 9)
+    seen_ready = 0
     for _ in range(400):
         r = e1.ram[0].numpy()
         fl = int(r[I_FLOOR])
         m = int(r[I_MODE])
         px = int(r[SL_EX][0])
+        p_st = int(r[SL_ST][0])
         en = int(r[I_ENEM])
-        bhp = int(r[SL_BHP][2:16].sum())
-        if m == 5 and fl == next_floor and px != 0 and (en > 0 or bhp > 0):
-            break
+        bhp = int(np.where(r[SL_FLG][2:16] != 0, r[SL_BHP][2:16], 0).sum()) if is_boss_next else 0
+        ready = (m == 5 and fl == next_floor and px != 0 and p_st != 0 and ((bhp > 0) if is_boss_next else (en > 0)))
+        if ready:
+            seen_ready += 1
+            if seen_ready >= 10:
+                break
+        else:
+            seen_ready = 0
         e1.actions[0] = 0
         e1.step()
         acts.append(0)
@@ -328,8 +336,8 @@ def search_floor(
             p1s1 = ram[:, SL_ST][:, 0]
             dying0 = (prev_ram[:, I_MODE] == 5) & ((p1f0 == 0xFF) | ((p1s0 >= 0x12) & (p1s0 <= 0x15)))
             dying1 = (mode == 5) & ((p1f1 == 0xFF) | ((p1s1 >= 0x12) & (p1s1 <= 0x15)))
-            live0 = (prev_ram[:, I_MODE] == 5) & (prev_ram[:, I_PAUSE] == 0) & (~dying0) & (prev_ram[:, SL_EX][:, 0] != 0)
-            live1 = (mode == 5) & (pause == 0) & (~dying1) & (ram[:, SL_EX][:, 0] != 0)
+            live0 = (prev_ram[:, I_MODE] == 5) & (~dying0) & (prev_ram[:, SL_EX][:, 0] != 0)
+            live1 = (mode == 5) & (~dying1) & (ram[:, SL_EX][:, 0] != 0)
             same = cur_alive & (~done_np) & live0 & live1 & (prev_ram[:, I_FLOOR].astype(np.int32) == fl_c)
 
             ek = np.where(same, np.maximum(0, prev_ram[:, I_ENEM].astype(np.int32) - en_c), 0)
@@ -373,7 +381,7 @@ def search_floor(
             bad_now = cur_alive & (
                 game_over
                 | (cur_idle >= 900)
-                | (style == 'purist' & (pot1 != 0))
+                | ((style == 'purist') & (pot1 != 0))
             )
 
             if is_final:

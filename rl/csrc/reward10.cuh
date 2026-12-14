@@ -931,7 +931,7 @@ RL10_HD Signals observe_tinytoon(const std::uint8_t* r, EnvState& e) {
 RL10_HD Signals observe_snowbros(const std::uint8_t* r, EnvState& e) {
     auto& b = e.sb;
     const int mode = u8(r, 0x70);
-    const bool paused = u8(r, 0x51) != 0;
+    const bool paused = false;
     const int floor = u8(r, 0x73);
     const int flags = u8(r, 0x6F);
     const int lives_raw = u8(r, 0x76);

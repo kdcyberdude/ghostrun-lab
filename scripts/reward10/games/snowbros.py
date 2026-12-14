@@ -80,7 +80,7 @@ def boot(n):
         n.step((), 1)
     for _ in range(120):
         r = n.ram()
-        if r[0x70] == 5 and r[0x51] == 0 and r[0x50E] == 0 and r[0x476] != 0:
+        if r[0x70] == 5 and r[0x50E] == 0 and r[0x476] != 0:
             return
         n.step((), 1)
     raise RuntimeError('Snow Bros boot did not reach Floor 1 player control')
@@ -111,7 +111,7 @@ class Reader:
 
     def observe(self, r):
         mode = int(r[0x70])
-        paused = int(r[0x51]) != 0
+        paused = False
         floor = int(r[0x73])
         flags = int(r[0x6F])
         lives_raw = int(r[0x76])

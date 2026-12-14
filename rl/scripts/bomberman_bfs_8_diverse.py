@@ -103,7 +103,7 @@ def has_safe_escape(
     while q:
         x, y, dist = q.popleft()
         if not d[y, x] and dist >= 2:
-            if all(abs(x - ex) + abs(y - ey) >= (3 if et >= 2 else 2) for ex, ey, et in enemy_pts):
+            if all(abs(x - ex) + abs(y - ey) >= 2 for ex, ey, _ in enemy_pts):
                 return True
         if dist >= 7:
             continue
@@ -174,6 +174,7 @@ def bfs_first_step(
 def choose_bfs_action(
     ram_row: np.ndarray,
     style: str,
+    stage: int,
     visited_mask: np.ndarray,
     rng: np.random.Generator,
     jitter: float,
@@ -210,19 +211,27 @@ def choose_bfs_action(
 
     danger = compute_danger(grid, flame_r, flame_pass)
     e_avoid = np.zeros((ROWS, COLS), dtype=bool)
+    e_avoid_fast = np.zeros((ROWS, COLS), dtype=bool)
     for ex, ey, et in live_enemies:
-        e_rad = 3 if style == 'careful' else (0 if style == 'brawler' else (2 if et >= 2 else 1))
+        e_rad = 2 if (style == 'careful' or et >= 4) else (0 if style == 'brawler' else 1)
         for dy in range(-e_rad, e_rad + 1):
             for dx in range(-e_rad, e_rad + 1):
                 if abs(dx) + abs(dy) <= e_rad:
                     nx, ny = ex + dx, ey + dy
                     if 0 <= ny < ROWS and 0 <= nx < COLS:
                         e_avoid[ny, nx] = True
+        if et >= 4:
+            for dy in range(-3, 4):
+                for dx in range(-3, 4):
+                    if abs(dx) + abs(dy) <= 3:
+                        nx, ny = ex + dx, ey + dy
+                        if 0 <= ny < ROWS and 0 <= nx < COLS:
+                            e_avoid_fast[ny, nx] = True
         e_avoid[ey, ex] = True
 
     bombs_now = int((grid == 3).sum())
 
-    # 1. ESCAPE DANGER IMMEDIATELY! (Step 1 tile deeper away from adjacent danger so pixel hitbox clears blast border!)
+    # 1. ESCAPE DANGER IMMEDIATELY! (Prefer escaping AWAY from both bomb blast AND fast enemies!)
     adj_danger = False
     for dx, dy, _ in DIRS:
         nx, ny = px + dx, py + dy
@@ -230,7 +239,7 @@ def choose_bfs_action(
             adj_danger = True
             break
     if danger[py, px] or e_avoid[py, px]:
-        deep_safe = walk_mask & (~danger) & (~e_avoid)
+        deep_safe = walk_mask & (~danger) & (~e_avoid) & (~e_avoid_fast)
         for dx, dy, _ in DIRS:
             shifted = np.zeros_like(danger)
             if dx == 1: shifted[:, 1:] = danger[:, :-1]
@@ -238,11 +247,15 @@ def choose_bfs_action(
             elif dy == 1: shifted[1:, :] = danger[:-1, :]
             elif dy == -1: shifted[:-1, :] = danger[1:, :]
             deep_safe &= (~shifted)
-        act, _, _ = bfs_first_step(grid, px, py, deep_safe, None, False, wall_pass, dir_order)
+        act, _, _ = bfs_first_step(grid, px, py, deep_safe, e_avoid, False, wall_pass, dir_order)
+        if act != 0:
+            return act
+        safe_f = walk_mask & (~danger) & (~e_avoid) & (~e_avoid_fast)
+        act, _, _ = bfs_first_step(grid, px, py, safe_f, e_avoid, False, wall_pass, dir_order)
         if act != 0:
             return act
         safe = walk_mask & (~danger) & (~e_avoid)
-        act, _, _ = bfs_first_step(grid, px, py, safe, None, False, wall_pass, dir_order)
+        act, _, _ = bfs_first_step(grid, px, py, safe, e_avoid, False, wall_pass, dir_order)
         if act != 0:
             return act
         safe2 = walk_mask & (~danger)
@@ -290,8 +303,9 @@ def choose_bfs_action(
     soft_now = int(soft_mask.sum())
     door_open = bool(np.any(grid == 8))
 
-    # 4a. Collector: uncover hidden power-up (5) first!
-    if style == 'collector' and np.any(grid == 5):
+    # 4a. Collector (every stage) + key power-up stages (S03 Remote Detonator, S04 Skate, S10 Wallpass, S30 Flamepass) for non-precision!
+    want_pu = (style == 'collector') or (style != 'precision' and stage in (3, 4, 10, 30))
+    if want_pu and np.any(grid == 5):
         ys5, xs5 = np.nonzero(grid == 5)
         adj5 = np.zeros((ROWS, COLS), dtype=bool)
         for dx, dy, _ in DIRS:
@@ -303,6 +317,19 @@ def choose_bfs_action(
         act, _, _ = bfs_first_step(grid, px, py, adj5, avoid, False, wall_pass, dir_order)
         if act != 0:
             return act
+        # Path through soft blocks directly toward the hidden power-up!
+        pu5_mask = (grid == 5)
+        act_p, _, _ = bfs_first_step(grid, px, py, pu5_mask, danger, True, True, dir_order)
+        if act_p != 0:
+            for dx, dy, a_code in DIRS:
+                if a_code == act_p:
+                    nx, ny = px + dx, py + dy
+                    if 0 <= ny < ROWS and 0 <= nx < COLS and (int(grid[ny, nx]) in (2, 4, 5)):
+                        if bombs_now == 0 and has_safe_escape(grid, px, py, px, py, flame_r, flame_pass, live_enemies, wall_pass):
+                            return 9
+                        return 0
+                    if 0 <= ny < ROWS and 0 <= nx < COLS and not avoid[ny, nx]:
+                        return act_p
 
     # 4b. Demolition: blow up >= 70% of soft blocks (2) before exiting!
     if style == 'demolition' and soft_init > 4 and soft_now > max(3, int(soft_init * 0.30)) and step_in_stage < 2400:
@@ -500,15 +527,19 @@ def solve_stage_bfs(
             a_out = np.zeros(N, dtype=np.int16)
             for i in np.flatnonzero(cur_alive):
                 px_i = int(prev_ram[i, I_X]); py_i = int(prev_ram[i, I_Y])
+                es_i = prev_ram[i, SL_ES]
+                live_m = (es_i >= 1) & (es_i <= 8)
+                e_close = bool(np.any(live_m & ((np.abs(prev_ram[i, SL_EX].astype(np.int32) - px_i) + np.abs(prev_ram[i, SL_EY].astype(np.int32) - py_i)) <= 4)))
                 recompute = (
                     hold_rem[i] <= 0
+                    or e_close
                     or px_i != last_xy[i, 0]
                     or py_i != last_xy[i, 1]
                     or last_act[i] in (0, 9, 27)
                 )
                 if recompute:
                     act_i = choose_bfs_action(
-                        prev_ram[i], style, visited[i], rng, float(jitters[i]), soft0, int(cur_steps[i]), dir_orders[i]
+                        prev_ram[i], style, stage, visited[i], rng, float(jitters[i]), soft0, int(cur_steps[i]), dir_orders[i]
                     )
                     last_act[i] = act_i
                     last_xy[i, 0] = px_i; last_xy[i, 1] = py_i
@@ -612,9 +643,10 @@ def solve_stage_bfs(
                     ek = max(0, en0 - int((ram[i, SL_ES] != 0).sum()))
                     do = 1 if np.any(g_i == 8) else 0
                     pu = int(cur_M[i, bm.M_PU] > 0)
-                    sf_b = min(6, int(cur_M[i, bm.M_SOFT]) // max(1, soft0 // 6))
+                    sf_b = min(14, int(cur_M[i, bm.M_SOFT]) // 3)
                     k = (ek, do, pu, sf_b)
-                    pv = ek * 14.0 + do * 18.0 + pu * (22.0 if style == 'collector' else 4.0) + sf_b * (6.0 if style == 'demolition' else 1.5)
+                    want_pu_s = (style == 'collector') or (style != 'precision' and stage in (3, 4, 10, 30))
+                    pv = ek * 14.0 + do * 18.0 + pu * (28.0 if want_pu_s else 4.0) + sf_b * (5.0 if style == 'demolition' else 1.5)
                     if k not in cells and len(free_slots) > 16:
                         sid = free_slots.pop(); cells[k] = sid
                         nid = len(node_parent)

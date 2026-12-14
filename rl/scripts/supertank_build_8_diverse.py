@@ -375,7 +375,7 @@ def search_stage(
             if is_final:
                 won_now = cur_alive & (~bad_now) & (((ev_np & 8) != 0) | ((st_c > N_STAGES) & live1))
             else:
-                won_now = cur_alive & (~bad_now) & ((left_c == 0) | (st_c > stage))
+                won_now = cur_alive & (~bad_now) & (~done_np) & (((left_c == 0) & (st_c == stage) & live1) | ((st_c == stage + 1) & (left_c == 20)))
 
             if np.any(won_now):
                 for idx in np.flatnonzero(won_now):
@@ -518,21 +518,31 @@ def run_style_worker(args_tuple):
                 continue
 
             ok = False
-            for attempt in range(3):
-                z_acts, end_rec, z_info, ok = search_stage(
+            trans_acts = np.zeros(0, dtype=np.int16)
+            next_start_rec = None
+            for attempt in range(5):
+                z_acts, end_rec, z_info, ok_s = search_stage(
                     env, style, stage, cur_rec,
                     phase_a_max_s=phase_a_s, phase_b_s=phase_b_s,
                     seed=seed + attempt * 7919,
                 )
-                if ok:
+                if not ok_s:
+                    print(f'[st:{style:13s}] S{stage:02d} search retry {attempt+1}/5...', flush=True)
+                    continue
+                try:
+                    if stage < N_STAGES:
+                        trans_acts, next_start_rec = build_transition_actions(end_rec, stage + 1, lib_path)
+                    else:
+                        trans_acts, _ = build_transition_actions(end_rec, N_STAGES + 1, lib_path) if end_rec is not None else (np.zeros(0, dtype=np.int16), None)
+                    ok = True
                     break
-                print(f'[st:{style:13s}] S{stage:02d} retry {attempt+1}/3...', flush=True)
+                except RuntimeError as te:
+                    print(f'[st:{style:13s}] S{stage:02d} transition retry {attempt+1}/5 ({te})...', flush=True)
 
             if not ok:
-                raise RuntimeError(f'[{style}] Failed to clear S{stage:02d} after 3 attempts')
+                raise RuntimeError(f'[{style}] Failed to clear S{stage:02d} after 5 attempts')
 
             if stage < N_STAGES:
-                trans_acts, next_start_rec = build_transition_actions(end_rec, stage + 1, lib_path)
                 z_full = np.concatenate([z_acts, trans_acts])
                 np.save(ckpt_acts, z_full)
                 np.savez(ckpt_end, **next_start_rec)
@@ -543,8 +553,6 @@ def run_style_worker(args_tuple):
                 window_recs.append(cur_rec)
                 window_offsets.append(sum(len(x) for x in all_acts))
             else:
-                # On final stage 35, step through tally until stage 36 loads (won=True)!
-                trans_acts, _ = build_transition_actions(end_rec, N_STAGES + 1, lib_path) if end_rec is not None else (np.zeros(0, dtype=np.int16), None)
                 z_full = np.concatenate([z_acts, trans_acts])
                 np.save(ckpt_acts, z_full)
                 ckpt_meta.write_text(json.dumps(z_info, indent=2))

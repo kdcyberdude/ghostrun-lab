@@ -831,8 +831,8 @@ class GameStyleScorer:
             p1s0, p1s1 = self._b(before, 0x50E), self._b(after, 0x50E)
             dying0 = (self._b(before, 0x70) == 5) & ((p1f0 == 0xFF) | ((p1s0 >= 0x12) & (p1s0 <= 0x15)))
             dying1 = (self._b(after, 0x70) == 5) & ((p1f1 == 0xFF) | ((p1s1 >= 0x12) & (p1s1 <= 0x15)))
-            live0 = (self._b(before, 0x70) == 5) & (self._b(before, 0x51) == 0) & (~dying0) & (self._b(before, 0x476) != 0)
-            live1 = (self._b(after, 0x70) == 5) & (self._b(after, 0x51) == 0) & (~dying1) & (self._b(after, 0x476) != 0)
+            live0 = (self._b(before, 0x70) == 5) & (~dying0) & (self._b(before, 0x476) != 0)
+            live1 = (self._b(after, 0x70) == 5) & (~dying1) & (self._b(after, 0x476) != 0)
             fl0, fl1 = self._b(before, 0x73), self._b(after, 0x73)
             same = (~done_b) & live0 & live1 & (fl0 == fl1)
 
