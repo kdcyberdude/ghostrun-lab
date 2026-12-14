@@ -68,7 +68,7 @@ def summarize_episode_factors(slug: str, acc: Dict[str, float], end_info: dict) 
     return out
 
 
-def replay_route(slug: str, mood_idx: int, actions: np.ndarray, max_steps: int = 100000) -> Dict[str, float]:
+def replay_route(slug: str, mood_idx: int, actions: np.ndarray, max_steps: int = 200000) -> Dict[str, float]:
     scorer = GS.GameStyleScorer(slug, count=1, device='cpu', gamma=0.995)
     env = rlenv.RlEnv(
         {slug: 1}, device='cpu', seed=0, sticky=False, idle_max=0, dropout=False,

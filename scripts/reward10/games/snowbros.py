@@ -122,6 +122,7 @@ class Reader:
         dying = bool(mode == 5 and not game_over and not won and (p1_flag == 0xFF or 0x12 <= p1_state <= 0x15))
         in_play = bool(mode == 5 and not paused and not game_over and not won and not dying and int(r[0x476]) != 0)
 
+        sc = _score(r)
         enemies = int(r[0x85])
         is_boss = (floor % 10) == 9
         cur_boss_hp = 0
@@ -137,15 +138,23 @@ class Reader:
             self.boss_hp0 = 0
         if in_play and not self.captured and (enemies > 0 or cur_boss_hp > 0):
             self.captured = True
-            self.enemies0 = enemies
-            self.boss_hp0 = cur_boss_hp
-        if is_boss and in_play and cur_boss_hp > self.boss_hp0:
+            if is_boss and cur_boss_hp == 0:
+                self.enemies0 = -1
+                self.boss_hp0 = sc // 10
+            else:
+                self.enemies0 = enemies
+                self.boss_hp0 = cur_boss_hp
+        if is_boss and self.enemies0 >= 0 and in_play and cur_boss_hp > self.boss_hp0:
             self.boss_hp0 = cur_boss_hp
 
         progress = 0.0
         valid = False
         if in_play and self.captured:
-            if is_boss and self.boss_hp0 > 0:
+            if is_boss and self.enemies0 < 0:
+                valid = True
+                ds10 = (sc // 10) - self.boss_hp0
+                progress = ds10 * 0.04 if ds10 > 0 else 0.0
+            elif is_boss and self.boss_hp0 > 0:
                 valid = True
                 dmg = max(0, self.boss_hp0 - cur_boss_hp)
                 progress = 100.0 * dmg / self.boss_hp0

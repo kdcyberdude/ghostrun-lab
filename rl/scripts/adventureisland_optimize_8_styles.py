@@ -292,12 +292,14 @@ def optimize_round_for_style(
     go_budget_s: float,
     mut_budget_s: float,
     seed: int,
+    extra_bbs: list[np.ndarray] | None = None,
 ) -> tuple[np.ndarray, dict | None, dict]:
     is_boss = ((round_ord % 4) == 3)
     rng = np.random.default_rng(seed + round_ord * 997 + AI_STYLES.index(style) * 10007)
 
-    # 1. Seed with fast backbone + direct global style transforms + phase-aligned idle prefixes
-    seeds_c = [bb_acts]
+    # 1. Seed with fast backbone + extra completed backbones + global style transforms + phase-aligned prefixes
+    all_bbs = [bb_acts] + ([b for b in extra_bbs if b is not None and len(b) > 0] if extra_bbs else [])
+    seeds_c = list(all_bbs)
     if style == 'low-attacker' and not is_boss:
         seeds_c.append(np.where(bb_acts >= 27, bb_acts - 27, bb_acts).astype(np.int16))
         seeds_c.append(np.where(bb_acts < 27, bb_acts + 27, bb_acts).astype(np.int16))
@@ -314,8 +316,9 @@ def optimize_round_for_style(
             if t % 8 < 7 and (jp[t] % 27) < 9:
                 jp[t] += 9
         seeds_c.append(jp)
-    for delay in range(1, 28):
-        seeds_c.append(np.concatenate([np.zeros(delay, dtype=np.int16), bb_acts]))
+    for b_cand in all_bbs[:3]:
+        for delay in range(1, 10):
+            seeds_c.append(np.concatenate([np.zeros(delay, dtype=np.int16), b_cand]))
 
     res0 = eval_round_batch(env_e, start_rec, seeds_c[:env_e.n], round_ord, style)
     best = None
@@ -323,25 +326,34 @@ def optimize_round_for_style(
         if r['ok'] and (best is None or r['score'] > best['score']):
             best = r
 
-    # Extra phase shifts if backbone desynced
+    # Extra phase shifts across all available backbones if desynced
     if best is None:
-        for base_d in (28, 60):
-            c2 = [np.concatenate([np.zeros(d, dtype=np.int16), bb_acts]) for d in range(base_d, base_d + env_e.n)]
+        for base_d in (10, 42):
+            c2 = [np.concatenate([np.zeros(d, dtype=np.int16), all_bbs[d % len(all_bbs)]]) for d in range(base_d, base_d + env_e.n)]
             for r in eval_round_batch(env_e, start_rec, c2, round_ord, style):
                 if r['ok'] and (best is None or r['score'] > best['score']):
                     best = r
             if best is not None:
                 break
 
-    # 2. Go-Explore fallback (if desynced or careful died on backbone) OR short collector/careful discovery
+    # 2. Go-Explore fallback (pre-seeded with all backbone checkpoints!) OR short collector/careful discovery
     run_go = (best is None) or (go_budget_s > 0.0 and style in ('careful', 'collector'))
     if run_go:
         pa = go_budget_s if best is not None else (360.0 if round_ord in (18, 22, 23, 27, 30) else 240.0)
         pb = max(6.0, go_budget_s * 0.35) if best is not None else 6.0
         n_tries = 1 if best is not None else 3
+        seed_trajs = []
+        for b_cand in all_bbs[:4]:
+            seed_trajs.append(b_cand)
+            for d_s in (2, 4, 8, 12):
+                seed_trajs.append(np.concatenate([np.zeros(d_s, dtype=np.int16), b_cand]))
         for g_att in range(n_tries):
             s_use = style if (best is not None or style == 'careful') else 'fast'
-            ga, ge, gi, gok = ai.search_round(env_s, s_use, round_ord, start_rec, phase_a_max_s=pa, phase_b_s=pb, seed=seed + 555 + g_att * 7919)
+            ga, ge, gi, gok = ai.search_round(
+                env_s, s_use, round_ord, start_rec,
+                phase_a_max_s=pa, phase_b_s=pb, seed=seed + 555 + g_att * 7919,
+                seed_trajs=seed_trajs if best is None else None,
+            )
             if gok and len(ga) > 0:
                 gres = eval_round_batch(env_e, start_rec, [ga], round_ord, style)[0]
                 if gres['ok'] and (best is None or gres['score'] > best['score']):
@@ -435,9 +447,17 @@ def run_style_worker(args_tuple):
                 continue
 
             bb_acts = np.load(bdir / f'round_{r_ord:02d}_acts.npy').astype(np.int16)
+            extra_bbs = []
+            for peer in ('explorer', 'attacker', 'fast', 'low-attacker'):
+                if peer == style:
+                    continue
+                pp = Path(out_root) / peer / f'opt_round_{r_ord:02d}_acts.npy'
+                if pp.exists():
+                    extra_bbs.append(np.load(pp).astype(np.int16))
             z_acts, end_rec, z_info = optimize_round_for_style(
                 env_e, env_s, style, r_ord, cur_rec, bb_acts,
                 go_budget_s=go_s, mut_budget_s=mut_s, seed=seed,
+                extra_bbs=extra_bbs,
             )
             print(
                 f'[ai-opt:{style:12s}] {z_info["round"]} DONE | steps={z_info["steps"]:4d} vit={z_info["vitality_mean"]:.2f} '

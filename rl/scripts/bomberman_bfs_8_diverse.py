@@ -181,6 +181,7 @@ def choose_bfs_action(
     soft_init: int,
     step_in_stage: int,
     dir_order: tuple[int, int, int, int],
+    danger_ttl: np.ndarray,
 ) -> int:
     """Fast BFS-guided bomb-safe action for a single Bomberman env."""
     if int(ram_row[I_RUN]) != 1 or int(ram_row[I_CTRL]) != 1 or int(ram_row[I_DY1]) != 0 or int(ram_row[I_DY2]) != 0:
@@ -209,7 +210,14 @@ def choose_bfs_action(
         if 1 <= t <= 8:
             live_enemies.append((max(0, min(COLS - 1, int(ex_a[k]))), max(0, min(ROWS - 1, int(ey_a[k]))), t))
 
-    danger = compute_danger(grid, flame_r, flame_pass)
+    danger_raw = compute_danger(grid, flame_r, flame_pass)
+    if flame_pass:
+        danger_ttl.fill(0)
+        danger = danger_raw
+    else:
+        danger_ttl[danger_ttl > 0] -= 1
+        danger_ttl[danger_raw] = 10
+        danger = danger_raw | (danger_ttl > 0)
     e_avoid = np.zeros((ROWS, COLS), dtype=bool)
     e_avoid_fast = np.zeros((ROWS, COLS), dtype=bool)
     for ex, ey, et in live_enemies:
@@ -272,10 +280,10 @@ def choose_bfs_action(
                     if 0 <= by_opp < ROWS and 0 <= bx_opp < COLS and danger[by_opp, bx_opp]:
                         return a_code
 
-    # 2. If remote detonator active and a bomb is ticking while we're safe, detonate it!
+    # 2. If remote detonator active and a bomb is ticking while we're safe, pulse B (0->27 rising edge!) to detonate!
     if remote and bombs_now > 0 and not danger[py, px]:
         if style != 'multikill' or any(danger[ey, ex] for ex, ey, _ in live_enemies):
-            return 27
+            return 27 if (step_in_stage % 2 == 0) else 0
 
     # Occasional exploration jitter on safe tiles
     if rng.random() < jitter:
@@ -294,6 +302,9 @@ def choose_bfs_action(
     # 3. Pick up any uncovered power-up (6) if reachable safely (collector every stage; others on key speed/pass utility stages!)
     pu_mask = (grid == 6)
     if np.any(pu_mask) and (style != 'precision' or stage in (1, 4, 10, 30)):
+        if pu_mask[py, px]:
+            # Entered power-up tile on sub-tile edge: step into tile center to collect it!
+            return (1, 3, 5, 7)[(step_in_stage // 3) & 3]
         act, _, _ = bfs_first_step(grid, px, py, pu_mask, avoid, False, wall_pass, dir_order)
         if act != 0:
             return act
@@ -500,7 +511,7 @@ def solve_stage_bfs(
         now = time.time()
         if best_sol is not None and (now - t_first) >= 4.0:
             break
-        if best_sol is None and (now - t0) >= budget_s:
+        if best_sol is None and ((now - t0) >= budget_s or (waves >= 50 and len(cells) <= 2 and (now - t0) >= 25.0)):
             break
         if now - last_hb >= 15.0:
             last_hb = now
@@ -534,6 +545,7 @@ def solve_stage_bfs(
         prev_ram = env.ram.numpy().copy()
         since_kill = np.full(N, 99, dtype=np.int32)
         visited = np.zeros((N, ROWS, COLS), dtype=bool)
+        danger_ttl = np.zeros((N, ROWS, COLS), dtype=np.int16)
         last_act = np.zeros(N, dtype=np.int16)
         last_xy = np.full((N, 2), -1, dtype=np.int32)
         hold_rem = np.zeros(N, dtype=np.int32)
@@ -559,14 +571,17 @@ def solve_stage_bfs(
                 )
                 if recompute:
                     act_i = choose_bfs_action(
-                        prev_ram[i], style, stage, visited[i], rng, float(jitters[i]), soft0, int(cur_steps[i]), dir_orders[i]
+                        prev_ram[i], style, stage, visited[i], rng, float(jitters[i]), soft0, int(cur_steps[i]), dir_orders[i], danger_ttl[i]
                     )
+                else:
+                    # Still decay danger_ttl on held ticks!
+                    danger_ttl[i][danger_ttl[i] > 0] -= 1
+                    hold_rem[i] -= 1
+                    act_i = int(last_act[i])
+                if recompute:
                     last_act[i] = act_i
                     last_xy[i, 0] = px_i; last_xy[i, 1] = py_i
                     hold_rem[i] = 0 if act_i in (0, 9, 27) else 3
-                else:
-                    hold_rem[i] -= 1
-                    act_i = int(last_act[i])
                 a_out[i] = act_i
             act_buf[:, st] = a_out
             env.actions[:] = torch.from_numpy(a_out)
@@ -752,7 +767,30 @@ def run_style_worker(args_tuple):
                 z_acts, end_rec, z_info, ok = solve_stage_bfs(env, style, stage, cur_rec, budget_s=budget_s, seed=seed + att * 7919)
                 if ok:
                     break
+                # If unlucky spawn map killed wave 1 quickly, jitter cur_rec slightly by re-running stage from stage-1's end with extra delay?
+                # Better: shift seed & also allow 1-life tanking on retry 2 if spawn is super tight!
                 print(f'[bm-bfs:{style:10s}] S{stage:02d} retry {att+1}/3...', flush=True)
+            if not ok and stage > 1:
+                # Re-clear stage-1 with a new seed to get a fresh RNG stage map for `stage`!
+                print(f'[bm-bfs:{style:10s}] S{stage:02d} unlucky spawn map -> re-seeding S{stage-1:02d} for fresh map!', flush=True)
+                prev_rec = window_recs[-2]
+                z_prev, end_prev, info_prev, ok_p = solve_stage_bfs(env, style, stage - 1, prev_rec, budget_s=budget_s, seed=seed + stage * 1337 + 99)
+                if ok_p:
+                    tr_p, next_p = bm.build_transition_actions(end_prev, stage, lib_path)
+                    z_prev_full = np.concatenate([z_prev, tr_p])
+                    np.save(style_dir / f'stage_{stage-1:02d}_acts.npy', z_prev_full)
+                    np.savez(style_dir / f'stage_{stage-1:02d}_end.npz', **next_p)
+                    (style_dir / f'stage_{stage-1:02d}_meta.json').write_text(json.dumps(info_prev, indent=2))
+                    all_acts[-1] = z_prev_full
+                    stage_summaries[-1] = info_prev
+                    cur_rec = next_p
+                    window_recs[-1] = cur_rec
+                    window_offsets[-1] = sum(len(x) for x in all_acts)
+                    for att in range(3):
+                        z_acts, end_rec, z_info, ok = solve_stage_bfs(env, style, stage, cur_rec, budget_s=budget_s, seed=seed + 50000 + att * 7919)
+                        if ok:
+                            break
+                        print(f'[bm-bfs:{style:10s}] S{stage:02d} post-reseed retry {att+1}/3...', flush=True)
             if not ok:
                 raise RuntimeError(f'[{style}] Failed to clear S{stage:02d}')
 

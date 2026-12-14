@@ -129,7 +129,7 @@ def build_transition_actions(cleared_rec: dict, next_floor: int, lib_path: Path)
     is_boss_next = ((next_floor % 10) == 9)
     seen_ready = 0
     zero_px_streak = 0
-    for t in range(900):
+    for t in range(1200):
         r = e1.ram[0].numpy()
         fl = int(r[I_FLOOR])
         m = int(r[I_MODE])
@@ -139,7 +139,9 @@ def build_transition_actions(cleared_rec: dict, next_floor: int, lib_path: Path)
         bhp = int(np.where(r[SL_FLG][2:16] != 0, r[SL_BHP][2:16], 0).sum()) if is_boss_next else 0
         if fl > next_floor:
             raise RuntimeError(f'Slot-machine floor warp detected: floor={fl} > expected {next_floor}')
-        ready = (m == 5 and fl == next_floor and px != 0 and p_st != 0 and p_st != 0x0D and ((bhp > 0 or en > 0) if is_boss_next else (en > 0)))
+        min_en = 2 if (next_floor % 10 == 0) else 1
+        in_boss_cs = (px != 0 and p_st < 0x13) or (en > 32) or ((next_floor % 10 == 0) and (p_st < 0x13 or en < 2))
+        ready = (m == 5 and fl == next_floor and px != 0 and p_st >= 0x13 and ((bhp > 0 or (min_en <= en <= 32)) if is_boss_next else (min_en <= en <= 32)))
         if ready:
             seen_ready += 1
             if seen_ready >= 10:
@@ -187,7 +189,7 @@ def build_transition_actions(cleared_rec: dict, next_floor: int, lib_path: Path)
                     px_s = rs[:, SL_EX][:, 0].astype(np.int32)
                     st_p = rs[:, SL_ST][:, 0].astype(np.int32)
                     en_s = rs[:, I_ENEM].astype(np.int32)
-                    rdy = (rs[:, I_MODE] == 5) & (fl_s == next_floor) & (px_s != 0) & (st_p != 0) & (st_p != 0x0D) & (en_s > 0)
+                    rdy = (rs[:, I_MODE] == 5) & (fl_s == next_floor) & (px_s != 0) & (st_p >= 0x13) & (en_s >= 1) & (en_s <= 32)
                     rdy_cnt = np.where(rdy, rdy_cnt + 1, 0)
                     hit = np.flatnonzero(rdy_cnt >= 10)
                     if len(hit) > 0:
@@ -202,15 +204,15 @@ def build_transition_actions(cleared_rec: dict, next_floor: int, lib_path: Path)
                 return np.concatenate([np.array(acts, dtype=np.int16), sched[found_i, :found_t]]), out_rec
         else:
             zero_px_streak = 0
-        # Pulse A/B during post-boss victory screen (p_st == 0x0D) to advance to next floor!
-        a_tr = (9 if (t % 4 == 0) else (27 if (t % 4 == 2) else 0)) if (p_st == 0x0D) else 0
+        # Pulse A/B during post-boss victory screen (p_st in 0x0C..0x11) to advance to next floor!
+        a_tr = (9 if (t % 4 == 0) else (27 if (t % 4 == 2) else 0)) if in_boss_cs else 0
         e1.actions[0] = a_tr
         e1.step()
         acts.append(a_tr)
 
     r = e1.ram[0].numpy()
-    if int(r[I_FLOOR]) != next_floor or int(r[SL_EX][0]) == 0:
-        raise RuntimeError(f'Transition failed: floor={int(r[I_FLOOR])} px={int(r[SL_EX][0])}, expected {next_floor}')
+    if int(r[I_FLOOR]) != next_floor or int(r[SL_EX][0]) == 0 or int(r[SL_ST][0]) < 0x13 or not (1 <= int(r[I_ENEM]) <= 32):
+        raise RuntimeError(f'Transition failed: floor={int(r[I_FLOOR])} px={int(r[SL_EX][0])} pst={hex(int(r[SL_ST][0]))} en={int(r[I_ENEM])}, expected {next_floor}')
     e1.place_save(0, torch.tensor([0], dtype=torch.int32), torch.tensor([65], dtype=torch.int32))
     out_rec = slotlib.read(e1, 0, [65])
     del e1
@@ -264,8 +266,8 @@ def search_floor(
             d_bhp = max(0, bhp0 - bh_sum) if bhp0 > 0 else 0
             d_3e6 = max(0, bhp3e6_0 - int(r_row[I_BHP3E6])) if bhp3e6_0 > 0 else 0
             roll = int(np.sum(flgs == 0xD4))
-            # Score rises on every boss hit (+500..+1000) & minion snowball kick; combine with boss HP & rolling snowballs!
-            return min(98.0, ds / 180.0 + d_bhp * 8.0 + d_3e6 * 2.0 + roll * 4.0)
+            # Uncapped score + boss HP progress so multi-boss / high-HP bosses (F20/F30/F40/F50) keep advancing!
+            return ds / 250.0 + d_bhp * 8.0 + d_3e6 * 2.0 + roll * 4.0
         en = int(r_row[I_ENEM])
         killed = max(0, en0 - en)
         flgs = r_row[SL_FLG][2:16]

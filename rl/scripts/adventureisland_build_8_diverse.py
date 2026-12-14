@@ -160,6 +160,7 @@ def search_round(
     phase_a_max_s: float,
     phase_b_s: float,
     seed: int,
+    seed_trajs: list[np.ndarray] | None = None,
 ) -> tuple[np.ndarray, dict | None, dict, bool]:
     is_final = (round_ord == N_ROUNDS - 1)
     is_boss = ((round_ord % 4) == 3)
@@ -245,6 +246,126 @@ def search_round(
         return acts, hs.astype(np.int32)
 
     pulse_axe = (style == 'attacker')
+
+    # Optional backbone archive pre-seeding: replay completed styles' round trajectories from ROOT
+    # and populate `cells` with every surviving checkpoint along the way so Go-Explore starts near the frontier!
+    if seed_trajs:
+        s_list = [np.asarray(a, dtype=np.int16) for a in seed_trajs if a is not None and len(a) > 0][:n_envs]
+        if s_list:
+            n_s = len(s_list)
+            max_s = max(len(a) for a in s_list)
+            mat_s = np.zeros((n_envs, max_s), dtype=np.int16)
+            lens_s = np.zeros(n_envs, dtype=np.int32)
+            for idx_s, arr_s in enumerate(s_list):
+                mat_s[idx_s, :len(arr_s)] = arr_s
+                lens_s[idx_s] = len(arr_s)
+            w.fill(0.0); w[ROOT] = 1.0
+            env.set_level_plan(0, 1.0, w)
+            env.kill.fill_(1); env.actions.fill_(0); env.step(); env.kill.fill_(0)
+            s_alive = np.zeros(n_envs, dtype=bool); s_alive[:n_s] = True
+            s_steps = np.zeros(n_envs, dtype=np.int32)
+            s_b2 = np.zeros(n_envs, dtype=bool)
+            s_M = np.zeros((n_envs, N_M), dtype=np.float32)
+            s_M[:n_s, M_LIVES] = float(start_lives)
+            prev_r = env.ram.numpy().copy()
+            for st in range(max_s):
+                if not np.any(s_alive):
+                    break
+                env.actions[:] = torch.from_numpy(mat_s[:, st])
+                env.step()
+                ram = env.ram.numpy()
+                done_np = env.done.numpy().astype(bool)
+                ev_np = env.events.numpy()
+                ord_c = ram[:, I_AREA].astype(np.int32) * 4 + ram[:, I_ROUND].astype(np.int32)
+                half_c = ram[:, I_HALF].astype(np.int32)
+                busy_c = ram[:, I_BUSY].astype(np.int32)
+                lives_c = ram[:, I_LIVES].astype(np.int32)
+                bh_c = ram[:, I_BHITS].astype(np.int32)
+                live0 = (prev_r[:, I_PAGE] >= 1) & ((prev_r[:, I_D0] | prev_r[:, I_D1]) == 0) & (prev_r[:, I_BUSY] == 0)
+                live1 = (ram[:, I_PAGE] >= 1) & ((ram[:, I_D0] | ram[:, I_D1]) == 0) & (busy_c == 0)
+                same = s_alive & (~done_np) & live0 & live1 & (prev_r[:, I_LIVES] == ram[:, I_LIVES])
+                air0, air1 = (prev_r[:, I_AIR] != 0), (ram[:, I_AIR] != 0)
+                dx_b = prev_r[:, I_X].astype(np.int32) - ram[:, I_X].astype(np.int32)
+                vit0, vit1 = prev_r[:, I_VIT].astype(np.int32), ram[:, I_VIT].astype(np.int32)
+                food_d = same & ((vit1 - vit0) > 0) & ((vit1 - vit0) < 16)
+                axes_d = np.zeros(n_envs, dtype=np.float32)
+                for k_i in range(3):
+                    act0 = (prev_r[:, I_A56[k_i]] != 0) & (prev_r[:, I_A57[k_i]] == 66)
+                    act1 = (ram[:, I_A56[k_i]] != 0) & (ram[:, I_A57[k_i]] == 66)
+                    axes_d += (same & act1 & ((~act0) | (ram[:, I_A5E[k_i]] <= prev_r[:, I_A5E[k_i]]))).astype(np.float32)
+                died_step = s_alive & live0 & (busy_c == 1)
+                s_steps += s_alive.astype(np.int32)
+                s_M[:, M_LIVE] += (s_alive & live1).astype(np.float32)
+                s_M[:, M_VIT] += (np.clip(vit1, 0, 16).astype(np.float32) / 16.0) * (s_alive & live1).astype(np.float32)
+                s_M[:, M_FOOD] += food_d.astype(np.float32)
+                s_M[:, M_AXES] += axes_d
+                s_M[:, M_AIR] += (same & air1).astype(np.float32)
+                s_M[:, M_JUMPS] += (same & air1 & (~air0)).astype(np.float32)
+                s_M[:, M_BACK] += np.where(same & (dx_b > 0) & (dx_b < 40), dx_b, 0).astype(np.float32)
+                s_M[:, M_DEATHS] += died_step.astype(np.float32)
+                s_M[:, M_LIVES] = np.where(s_alive, lives_c.astype(np.float32), s_M[:, M_LIVES])
+                game_over = (busy_c == 1) & (lives_c <= 1)
+                bad_now = s_alive & (game_over | (strict_zero_death & died_step))
+                if is_final:
+                    won_now = s_alive & (~bad_now) & (((ev_np & 8) != 0) | (ram[:, I_WIN] != 0))
+                else:
+                    won_now = s_alive & (~bad_now) & ((ord_c > round_ord) | ((ram[:, I_GOAL] == 1) & (half_c >= 60)))
+                if np.any(won_now):
+                    for idx in np.flatnonzero(won_now):
+                        sc_val = style_score(style, int(s_steps[idx]), s_M[idx])
+                        if best_sol is None or sc_val > best_sol[0]:
+                            end_rec = None
+                            if not is_final:
+                                env.place_save(0, torch.tensor([int(idx)], dtype=torch.int32), torch.tensor([CAP - 2], dtype=torch.int32))
+                                end_rec = slotlib.read(env, 0, [CAP - 2])
+                            best_sol = (sc_val, mat_s[idx, :st + 1].copy(), s_M[idx].copy(), end_rec, is_final)
+                            if t_first_sol is None:
+                                t_first_sol = time.time()
+                    s_alive[won_now] = False
+                s_alive &= (~bad_now) & (~done_np) & ((st + 1) < lens_s)
+                s_b2 |= (is_boss & (half_c >= 64) & (ram[:, I_BSTATE] == 2))
+                if st % 10 == 9 and len(free_slots) > 64:
+                    se, ss = [], []
+                    for i in np.flatnonzero(s_alive & live1 & (ord_c == round_ord)):
+                        yi = int(ram[i, I_Y]); airi = int(ram[i, I_AIR]); hv = int(half_c[i]); vit_i = int(ram[i, I_VIT])
+                        b2_i = bool(s_b2[i]); bs_i = int(ram[i, I_BSTATE]) if (is_boss and b2_i) else 0
+                        if yi < 16 or yi > 206 or (airi != 0 and yi > 192) or (vit_i == 0 and hv < 62):
+                            continue
+                        scr_sub = int(ram[i, I_SCR]) & 0x7F
+                        fx32 = hv * 4 + (scr_sub // 32)
+                        axe_i = 1 if int(ram[i, I_AXE]) != 0 else 0
+                        bv = 30 if (is_boss and b2_i and bs_i >= 3) else (int(bh_c[i]) if (is_boss and b2_i and bs_i == 2 and int(bh_c[i]) <= 32) else 0)
+                        pv = (
+                            float(hv * 256 + scr_sub) + float(int(ram[i, I_X]))
+                            + (40.0 if airi == 0 else 0.0)
+                            + (-350.0 if (vit_i <= 2 and (hv < 60 or (is_boss and bs_i <= 2))) else 0.0)
+                            + (4000.0 if (is_boss and axe_i) else 0.0) + (5000.0 if (is_boss and b2_i) else 0.0)
+                            + float(bv * 400 + bs_i * 800) + float(vit_i) * (48.0 if is_boss else 16.0)
+                            + float(min(int(lives_c[i]), 3)) * 60.0
+                        )
+                        if pv > best_p_seen:
+                            best_p_seen = pv
+                        phase_i = (int(s_steps[i]) // 20) & 3
+                        b_sub = (int(ram[i, I_X]) // 24) if (is_boss and (hv >= 63 or bs_i == 2)) else ((yi // 24) * 8 + (0 if airi == 0 else 4) + phase_i)
+                        k = (fx32, bv, axe_i, bs_i, vit_i // 4, b_sub)
+                        if k not in cells and len(free_slots) > 32:
+                            sid = free_slots.pop()
+                            cells[k] = sid
+                            nid = len(node_parent)
+                            node_parent.append(0)
+                            node_actions.append(mat_s[i, :st + 1].copy())
+                            slot_to_node[sid] = nid
+                            slot_prog[sid] = pv
+                            slot_steps[sid] = int(s_steps[i])
+                            slot_idle[sid] = 0
+                            slot_b2[sid] = b2_i
+                            slot_M[sid] = s_M[i]
+                            slot_score[sid] = style_score(style, int(s_steps[i]), s_M[i])
+                            se.append(int(i)); ss.append(sid)
+                    if se:
+                        env.place_save(0, torch.tensor(se, dtype=torch.int32), torch.tensor(ss, dtype=torch.int32))
+                prev_r = ram.copy()
+            print(f'[ai:{style:12s}] {area_i+1}-{round_i+1} pre-seeded {len(cells)} cells (max_p={best_p_seen:.0f}) from {n_s} backbones', flush=True)
 
     while True:
         now = time.time()
@@ -425,30 +546,30 @@ def search_round(
                     b2_i = bool(cur_b2[i])
                     bs_i = int(ram[i, I_BSTATE]) if (is_boss and b2_i) else 0
                     # Never save off-screen/pit-falling suicide cells OR vit==0 starvation corpses (including during active boss fight!)
-                    if yi < 16 or yi > 206 or (airi != 0 and yi > 160) or (vit_i == 0 and (hv < 62 or (is_boss and bs_i <= 2))):
+                    if yi < 16 or yi > 206 or (airi != 0 and yi > 192) or (vit_i == 0 and hv < 62):
                         continue
                     scr_sub = int(ram[i, I_SCR]) & 0x7F
                     fx32 = hv * 4 + (scr_sub // 32)
                     axe_i = 1 if int(ram[i, I_AXE]) != 0 else 0
                     bv = 30 if (is_boss and b2_i and bs_i >= 3) else (int(bh_c[i]) if (is_boss and b2_i and bs_i == 2 and int(bh_c[i]) <= 32) else 0)
-                    gnd_bonus = (220.0 + max(0.0, 200.0 - float(yi)) * 2.0) if (airi == 0) else 0.0
+                    gnd_bonus = 40.0 if (airi == 0) else 0.0
                     starve_pen = -350.0 if (vit_i <= 2 and (hv < 60 or (is_boss and bs_i <= 2))) else 0.0
                     pv = (
-                        float(hv * 128 + scr_sub)
+                        float(hv * 256 + scr_sub)
                         + float(int(ram[i, I_X]))
                         + gnd_bonus
                         + starve_pen
                         + (4000.0 if (is_boss and axe_i) else 0.0)
                         + (5000.0 if (is_boss and b2_i) else 0.0)
                         + float(bv * 400 + bs_i * 800)
-                        + float(vit_i) * (48.0 if is_boss else 32.0)
+                        + float(vit_i) * (48.0 if is_boss else 16.0)
                         + float(min(int(lives_c[i]), 3)) * 60.0
                     )
                     if pv > best_p_seen + 128.0:
                         best_p_seen = pv
                         deadline = max(deadline, time.time() + 100.0)
                     phase_i = (int(cur_steps[i]) // 20) & 3
-                    b_sub = (int(ram[i, I_X]) // 24) if (hv >= 63 or (is_boss and bs_i == 2)) else ((yi // 24) * 8 + (0 if airi == 0 else 4) + phase_i)
+                    b_sub = (int(ram[i, I_X]) // 24) if (is_boss and (hv >= 63 or bs_i == 2)) else ((yi // 24) * 8 + (0 if airi == 0 else 4) + phase_i)
                     k = (fx32, bv, axe_i, bs_i, int(ram[i, I_VIT]) // 4, b_sub)
                     sc_i = style_score(style, int(cur_steps[i]), cur_M[i])
                     if k not in cells:

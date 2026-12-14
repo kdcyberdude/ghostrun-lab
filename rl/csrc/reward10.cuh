@@ -941,6 +941,13 @@ RL10_HD Signals observe_snowbros(const std::uint8_t* r, EnvState& e) {
     const bool dying = mode == 5 && !game_over && !won && (p1_flag == 0xFF || (0x12 <= p1_state && p1_state <= 0x15));
     const bool in_play = mode == 5 && !paused && !game_over && !won && !dying && u8(r, 0x476) != 0;
 
+    long long sc = 0, p10 = 1;
+    for (int a = 0x733; a < 0x73B; ++a) {
+        const int d = u8(r, a);
+        if (d <= 9) sc += static_cast<long long>(d) * p10;
+        p10 *= 10;
+    }
+
     const int enemies = u8(r, 0x85);
     const bool is_boss = (floor % 10) == 9;
     int cur_boss_hp = 0;
@@ -952,14 +959,25 @@ RL10_HD Signals observe_snowbros(const std::uint8_t* r, EnvState& e) {
         b.has_floor = true; b.floor = floor; b.captured = false; b.enemies0 = 0; b.boss_hp0 = 0;
     }
     if (in_play && !b.captured && (enemies > 0 || cur_boss_hp > 0)) {
-        b.captured = true; b.enemies0 = enemies; b.boss_hp0 = cur_boss_hp;
+        b.captured = true;
+        if (is_boss && cur_boss_hp == 0) {
+            b.enemies0 = -1;
+            b.boss_hp0 = static_cast<int>(sc / 10);
+        } else {
+            b.enemies0 = enemies;
+            b.boss_hp0 = cur_boss_hp;
+        }
     }
-    if (is_boss && in_play && cur_boss_hp > b.boss_hp0) b.boss_hp0 = cur_boss_hp;
+    if (is_boss && b.enemies0 >= 0 && in_play && cur_boss_hp > b.boss_hp0) b.boss_hp0 = cur_boss_hp;
 
     double progress = 0.0;
     bool valid = false;
     if (in_play && b.captured) {
-        if (is_boss && b.boss_hp0 > 0) {
+        if (is_boss && b.enemies0 < 0) {
+            valid = true;
+            const int ds10 = static_cast<int>(sc / 10) - b.boss_hp0;
+            progress = ds10 > 0 ? static_cast<double>(ds10) * 0.04 : 0.0;
+        } else if (is_boss && b.boss_hp0 > 0) {
             valid = true;
             const int dmg = b.boss_hp0 > cur_boss_hp ? b.boss_hp0 - cur_boss_hp : 0;
             progress = 100.0 * static_cast<double>(dmg) / static_cast<double>(b.boss_hp0);
@@ -976,12 +994,6 @@ RL10_HD Signals observe_snowbros(const std::uint8_t* r, EnvState& e) {
             if (snow_frac > 1.0) snow_frac = 1.0;
             progress = 85.0 * static_cast<double>(killed) / static_cast<double>(b.enemies0) + 15.0 * snow_frac;
         }
-    }
-    long long sc = 0, p10 = 1;
-    for (int a = 0x733; a < 0x73B; ++a) {
-        const int d = u8(r, a);
-        if (d <= 9) sc += static_cast<long long>(d) * p10;
-        p10 *= 10;
     }
     Signals s = blank();
     s.in_play = in_play;
