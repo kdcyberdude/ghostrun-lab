@@ -213,7 +213,7 @@ def choose_bfs_action(
     e_avoid = np.zeros((ROWS, COLS), dtype=bool)
     e_avoid_fast = np.zeros((ROWS, COLS), dtype=bool)
     for ex, ey, et in live_enemies:
-        e_rad = 2 if (style == 'careful' or et >= 4) else (0 if style == 'brawler' else 1)
+        e_rad = 2 if et >= 4 else (0 if style == 'brawler' else 1)
         for dy in range(-e_rad, e_rad + 1):
             for dx in range(-e_rad, e_rad + 1):
                 if abs(dx) + abs(dy) <= e_rad:
@@ -291,9 +291,9 @@ def choose_bfs_action(
 
     avoid = danger | e_avoid
 
-    # 3. Pick up any uncovered power-up (6) if reachable safely (priority #1 for collector, helpful for all except precision)
+    # 3. Pick up any uncovered power-up (6) if reachable safely (collector every stage; others on key speed/pass utility stages!)
     pu_mask = (grid == 6)
-    if np.any(pu_mask) and style != 'precision':
+    if np.any(pu_mask) and (style != 'precision' or stage in (1, 4, 10, 30)):
         act, _, _ = bfs_first_step(grid, px, py, pu_mask, avoid, False, wall_pass, dir_order)
         if act != 0:
             return act
@@ -303,8 +303,13 @@ def choose_bfs_action(
     soft_now = int(soft_mask.sum())
     door_open = bool(np.any(grid == 8))
 
-    # 4a. Collector (every stage) + key power-up stages (S03 Remote Detonator, S04 Skate, S10 Wallpass, S30 Flamepass) for non-precision!
-    want_pu = (style == 'collector') or (style != 'precision' and stage in (3, 4, 10, 30))
+    # 4a. Key power-up stages (S01 Fire, S02 Bomb, S03 Detonator, S04 Skate, S10 Wallpass, S30 Flamepass) + Collector on EVERY stage (safely after enemies cleared or far!)
+    min_ed_all = min((abs(ex - px) + abs(ey - py) for ex, ey, _ in live_enemies), default=99)
+    want_pu = (
+        (style == 'collector' and ((not live_enemies) or min_ed_all >= 5))
+        or (stage in (1, 4, 10, 30))
+        or (style != 'precision' and stage in (2, 3))
+    )
     if want_pu and np.any(grid == 5):
         ys5, xs5 = np.nonzero(grid == 5)
         adj5 = np.zeros((ROWS, COLS), dtype=bool)
@@ -331,8 +336,8 @@ def choose_bfs_action(
                     if 0 <= ny < ROWS and 0 <= nx < COLS and not avoid[ny, nx]:
                         return act_p
 
-    # 4b. Demolition: blow up >= 70% of soft blocks (2) before exiting!
-    if style == 'demolition' and soft_init > 4 and soft_now > max(3, int(soft_init * 0.30)) and step_in_stage < 2400:
+    # 4b. Demolition: after enemies are cleared (100% safe!), blow up >= 80% of soft blocks (2) before exiting!
+    if style == 'demolition' and (not live_enemies) and soft_init > 4 and soft_now > max(2, int(soft_init * 0.20)) and step_in_stage < 3200:
         adj_soft = np.zeros((ROWS, COLS), dtype=bool)
         ys2, xs2 = np.nonzero(grid == 2)
         for sy, sx in zip(ys2.tolist(), xs2.tolist()):
@@ -346,8 +351,8 @@ def choose_bfs_action(
         if act != 0:
             return act
 
-    # 4c. Explorer: walk unvisited open tiles before exiting!
-    if style == 'explorer' and step_in_stage < 1800:
+    # 4c. Explorer: after enemies are cleared (100% safe!), roam all unvisited open tiles before exiting!
+    if style == 'explorer' and (not live_enemies) and step_in_stage < 2800:
         unvis = walk_mask & (~visited_mask) & (~avoid)
         if int(unvis.sum()) >= 6:
             act, _, _ = bfs_first_step(grid, px, py, unvis, avoid, False, wall_pass, dir_order)
@@ -368,9 +373,24 @@ def choose_bfs_action(
             for ex, ey, et in live_enemies:
                 if (ex == px and abs(ey - py) <= flame_r + 1) or (ey == py and abs(ex - px) <= flame_r + 1) or (abs(ex - px) + abs(ey - py) <= (3 if et >= 2 else 2)):
                     hit_cnt += 1
-            want_bomb = (hit_cnt >= 2) if (style == 'multikill' and len(live_enemies) >= 2 and step_in_stage < 1600) else (hit_cnt >= 1)
+            min_ed = min((abs(ex - px) + abs(ey - py) for ex, ey, _ in live_enemies), default=99)
+            want_bomb = (hit_cnt >= 2 or min_ed <= 3) if (style == 'multikill' and len(live_enemies) >= 2 and step_in_stage < 1200) else (hit_cnt >= 1)
             if want_bomb and has_safe_escape(grid, px, py, px, py, flame_r, flame_pass, live_enemies, wall_pass):
                 return 9
+
+        # Careful: keep extra distance (step away if an enemy is within dist <= 3 and no bomb ticking)
+        if style == 'careful' and bombs_now == 0 and min_ed <= 3:
+            far_mask = walk_mask & (~avoid)
+            for ex, ey, _ in live_enemies:
+                for dy in range(-3, 4):
+                    for dx in range(-3, 4):
+                        if abs(dx) + abs(dy) <= 3:
+                            nx, ny = ex + dx, ey + dy
+                            if 0 <= ny < ROWS and 0 <= nx < COLS:
+                                far_mask[ny, nx] = False
+            act_f, _, _ = bfs_first_step(grid, px, py, far_mask, avoid, False, wall_pass, dir_order)
+            if act_f != 0:
+                return act_f
 
         e_goal = np.zeros((ROWS, COLS), dtype=bool)
         min_d = 1 if style == 'brawler' else (3 if style == 'careful' else 2)
@@ -644,9 +664,10 @@ def solve_stage_bfs(
                     do = 1 if np.any(g_i == 8) else 0
                     pu = int(cur_M[i, bm.M_PU] > 0)
                     sf_b = min(14, int(cur_M[i, bm.M_SOFT]) // 3)
-                    k = (ek, do, pu, sf_b)
+                    wk_b = min(12, int(cur_M[i, bm.M_WALK]) // 120) if style == 'explorer' else 0
+                    k = (ek, do, pu, sf_b + wk_b * 16)
                     want_pu_s = (style == 'collector') or (style != 'precision' and stage in (3, 4, 10, 30))
-                    pv = ek * 14.0 + do * 18.0 + pu * (28.0 if want_pu_s else 4.0) + sf_b * (5.0 if style == 'demolition' else 1.5)
+                    pv = ek * 14.0 + do * 18.0 + pu * (28.0 if want_pu_s else 4.0) + sf_b * (5.0 if style == 'demolition' else 1.5) + wk_b * 4.0
                     if k not in cells and len(free_slots) > 16:
                         sid = free_slots.pop(); cells[k] = sid
                         nid = len(node_parent)

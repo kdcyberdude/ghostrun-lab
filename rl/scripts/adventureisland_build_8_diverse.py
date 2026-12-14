@@ -314,9 +314,9 @@ def search_round(
             elif st % 6 == 4 and style != 'low-attacker':
                 a_out[(team_id == 1) & (a_out >= 27)] -= 27
             a_out[(hold == 1) & ((a_out % 27) >= 9)] -= 9
-            # Once 8-4 final boss is dead (bs >= 3), hold still so lingering fireballs don't interrupt ending ($91: 3->5->6->$46=1)
-            if is_final:
-                a_out[cur_b2 & (ram[:, I_BSTATE] >= 3) if st > 0 else np.zeros(n_envs, dtype=bool)] = 0
+            # Once ANY boss is dead (bs >= 3), hold still so lingering fireballs don't interrupt round clear ($91: 3->4/5/6)
+            if is_boss:
+                a_out[cur_b2 & (prev_ram[:, I_BSTATE] >= 3)] = 0
             act_buf[:, st] = a_out
             env.actions[:] = torch.from_numpy(a_out)
             env.step()

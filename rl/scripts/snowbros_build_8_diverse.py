@@ -38,22 +38,25 @@ SB_STYLES = GAME_STYLES['snowbros']
 N_FLOORS = 50
 
 SB_RAM_ADDRS = (
-    [0x51, 0x6F, 0x70, 0x73, 0x76, 0x78, 0x85]
-    + list(range(0x37E, 0x38E))   # boss HP slots 0..15
+    [0x51, 0x6F, 0x70, 0x73, 0x76, 0x78, 0x85, 0x3E6]
+    + list(range(0x37E, 0x38E))   # boss/snow timer slots 0..15
     + list(range(0x450, 0x460))   # entity flags 0..15
     + list(range(0x463, 0x473))   # entity Y 0..15
     + list(range(0x476, 0x486))   # entity X 0..15
     + list(range(0x50E, 0x51E))   # entity state 0..15
+    + list(range(0x733, 0x73B))   # P1 score (8 decimal digits LSB-first)
 )
 R_IDX = {a: i for i, a in enumerate(SB_RAM_ADDRS)}
-I_PAUSE, I_FLAGS, I_MODE, I_FLOOR, I_LIVES, I_POT, I_ENEM = [
-    R_IDX[a] for a in [0x51, 0x6F, 0x70, 0x73, 0x76, 0x78, 0x85]
+I_PAUSE, I_FLAGS, I_MODE, I_FLOOR, I_LIVES, I_POT, I_ENEM, I_BHP3E6 = [
+    R_IDX[a] for a in [0x51, 0x6F, 0x70, 0x73, 0x76, 0x78, 0x85, 0x3E6]
 ]
 SL_BHP = slice(R_IDX[0x37E], R_IDX[0x37E] + 16)
 SL_FLG = slice(R_IDX[0x450], R_IDX[0x450] + 16)
 SL_EY = slice(R_IDX[0x463], R_IDX[0x463] + 16)
 SL_EX = slice(R_IDX[0x476], R_IDX[0x476] + 16)
 SL_ST = slice(R_IDX[0x50E], R_IDX[0x50E] + 16)
+SL_SCR = slice(R_IDX[0x733], R_IDX[0x733] + 8)
+SCR_POW = np.array([1, 10, 100, 1000, 10000, 100000, 1000000, 10000000], dtype=np.int64)
 
 M_LIVE, M_KILLS, M_MULTI, M_KICK, M_POTS, M_POT_T, M_UPPER, M_JUMPS, M_NEAR, M_DEATHS, M_LIVES = range(11)
 N_M = 11
@@ -125,7 +128,8 @@ def build_transition_actions(cleared_rec: dict, next_floor: int, lib_path: Path)
     acts: list[int] = []
     is_boss_next = ((next_floor % 10) == 9)
     seen_ready = 0
-    for _ in range(400):
+    zero_px_streak = 0
+    for t in range(900):
         r = e1.ram[0].numpy()
         fl = int(r[I_FLOOR])
         m = int(r[I_MODE])
@@ -133,20 +137,80 @@ def build_transition_actions(cleared_rec: dict, next_floor: int, lib_path: Path)
         p_st = int(r[SL_ST][0])
         en = int(r[I_ENEM])
         bhp = int(np.where(r[SL_FLG][2:16] != 0, r[SL_BHP][2:16], 0).sum()) if is_boss_next else 0
-        ready = (m == 5 and fl == next_floor and px != 0 and p_st != 0 and ((bhp > 0) if is_boss_next else (en > 0)))
+        if fl > next_floor:
+            raise RuntimeError(f'Slot-machine floor warp detected: floor={fl} > expected {next_floor}')
+        ready = (m == 5 and fl == next_floor and px != 0 and p_st != 0 and p_st != 0x0D and ((bhp > 0 or en > 0) if is_boss_next else (en > 0)))
         if ready:
             seen_ready += 1
             if seen_ready >= 10:
                 break
         else:
             seen_ready = 0
-        e1.actions[0] = 0
+        if fl == next_floor and px == 0 and p_st == 0:
+            zero_px_streak += 1
+            if zero_px_streak > 45:
+                # Bonus slot-machine screen! Run 64-env parallel A-press timing sweep to exit with 0 floor warp (fl == next_floor)!
+                e1.place_save(0, torch.tensor([0], dtype=torch.int32), torch.tensor([66], dtype=torch.int32))
+                slot_rec = slotlib.read(e1, 0, [66])
+                del e1
+                es = RlEnv(
+                    {'snowbros': 64}, device='cpu', seed=0, sticky=False, idle_max=0, dropout=False,
+                    level_cap=68, level_slots=64, pictures=False, lib_path=lib_path
+                )
+                es.bind_ram(SB_RAM_ADDRS)
+                es.set_restore_exact(True); es.set_allow_skip(False)
+                es.set_attempts(1 << 30, kill=True); es.set_attempt_through(True); es.set_only_kill(True); es.set_episode_level_end(-1)
+                slotlib.write(es, 0, [64], slot_rec)
+                ws = np.zeros(68); ws[64] = 1.0
+                es.set_level_plan(0, 1.0, ws); es.start()
+                rng_s = np.random.default_rng(next_floor * 97 + 13)
+                # Build 64 diverse A-press schedules (including proven p=3..15 + random timings)
+                sched = np.zeros((64, 560), dtype=np.int16)
+                for i in range(64):
+                    if i < 48:
+                        p = 3 + (i % 13); off = i // 13
+                        for st_s in range(560):
+                            if st_s >= 4 + off * 7 and ((st_s - off * 7) % p == 0):
+                                sched[i, st_s] = 9
+                    else:
+                        p1, p2, p3 = sorted(rng_s.integers(6, 180, size=3).tolist())
+                        for st_s in (p1, p2, p3, p3 + 30, p3 + 60, p3 + 90):
+                            if st_s < 560:
+                                sched[i, st_s] = 9
+                found_i = -1; found_t = 0
+                rdy_cnt = np.zeros(64, dtype=np.int32)
+                for st_s in range(560):
+                    es.actions[:] = torch.from_numpy(sched[:, st_s])
+                    es.step()
+                    rs = es.ram.numpy()
+                    fl_s = rs[:, I_FLOOR].astype(np.int32)
+                    px_s = rs[:, SL_EX][:, 0].astype(np.int32)
+                    st_p = rs[:, SL_ST][:, 0].astype(np.int32)
+                    en_s = rs[:, I_ENEM].astype(np.int32)
+                    rdy = (rs[:, I_MODE] == 5) & (fl_s == next_floor) & (px_s != 0) & (st_p != 0) & (st_p != 0x0D) & (en_s > 0)
+                    rdy_cnt = np.where(rdy, rdy_cnt + 1, 0)
+                    hit = np.flatnonzero(rdy_cnt >= 10)
+                    if len(hit) > 0:
+                        found_i = int(hit[0]); found_t = st_s + 1
+                        break
+                if found_i < 0:
+                    del es
+                    raise RuntimeError(f'Slot-machine sweep failed to land on fl={next_floor}')
+                es.place_save(0, torch.tensor([found_i], dtype=torch.int32), torch.tensor([65], dtype=torch.int32))
+                out_rec = slotlib.read(es, 0, [65])
+                del es
+                return np.concatenate([np.array(acts, dtype=np.int16), sched[found_i, :found_t]]), out_rec
+        else:
+            zero_px_streak = 0
+        # Pulse A/B during post-boss victory screen (p_st == 0x0D) to advance to next floor!
+        a_tr = (9 if (t % 4 == 0) else (27 if (t % 4 == 2) else 0)) if (p_st == 0x0D) else 0
+        e1.actions[0] = a_tr
         e1.step()
-        acts.append(0)
+        acts.append(a_tr)
 
     r = e1.ram[0].numpy()
-    if int(r[I_FLOOR]) != next_floor:
-        raise RuntimeError(f'Transition failed: floor={int(r[I_FLOOR])}, expected {next_floor}')
+    if int(r[I_FLOOR]) != next_floor or int(r[SL_EX][0]) == 0:
+        raise RuntimeError(f'Transition failed: floor={int(r[I_FLOOR])} px={int(r[SL_EX][0])}, expected {next_floor}')
     e1.place_save(0, torch.tensor([0], dtype=torch.int32), torch.tensor([65], dtype=torch.int32))
     out_rec = slotlib.read(e1, 0, [65])
     del e1
@@ -186,14 +250,22 @@ def search_floor(
     r0 = env.ram[0].numpy()
     en0 = max(1, int(r0[I_ENEM]))
     bhp0 = int(np.where(r0[SL_FLG][2:16] != 0, r0[SL_BHP][2:16], 0).sum()) if is_boss else 0
+    bhp3e6_0 = int(r0[I_BHP3E6]) if is_boss else 0
+    scr0 = int(np.sum(np.minimum(r0[SL_SCR].astype(np.int64), 9) * SCR_POW))
     px0, py0 = int(r0[SL_EX][0]), int(r0[SL_EY][0])
     start_lives = int(r0[I_LIVES]) & 0x7F
 
     def floor_prog(r_row: np.ndarray) -> float:
-        if is_boss and bhp0 > 0:
+        if is_boss:
+            scr = int(np.sum(np.minimum(r_row[SL_SCR].astype(np.int64), 9) * SCR_POW))
+            ds = max(0, scr - scr0)
             flgs = r_row[SL_FLG][2:16]
-            bh = int(np.where(flgs != 0, r_row[SL_BHP][2:16], 0).sum())
-            return 100.0 * max(0, bhp0 - bh) / float(bhp0)
+            bh_sum = int(np.where(flgs != 0, r_row[SL_BHP][2:16], 0).sum())
+            d_bhp = max(0, bhp0 - bh_sum) if bhp0 > 0 else 0
+            d_3e6 = max(0, bhp3e6_0 - int(r_row[I_BHP3E6])) if bhp3e6_0 > 0 else 0
+            roll = int(np.sum(flgs == 0xD4))
+            # Score rises on every boss hit (+500..+1000) & minion snowball kick; combine with boss HP & rolling snowballs!
+            return min(98.0, ds / 180.0 + d_bhp * 8.0 + d_3e6 * 2.0 + roll * 4.0)
         en = int(r_row[I_ENEM])
         killed = max(0, en0 - en)
         flgs = r_row[SL_FLG][2:16]
@@ -380,6 +452,7 @@ def search_floor(
             game_over = ((mode == 5) & ((lives_raw & 0x80) != 0)) | ((flags_c & 0x08) != 0)
             bad_now = cur_alive & (
                 game_over
+                | (died & ((lives_raw & 0x7F) <= 1))
                 | (cur_idle >= 900)
                 | ((style == 'purist') & (pot1 != 0))
             )
@@ -387,7 +460,7 @@ def search_floor(
             if is_final:
                 won_now = cur_alive & (~bad_now) & (((flags_c & 0x40) != 0) | ((mode == 5) & (fl_c >= N_FLOORS)) | ((ev_np & 8) != 0))
             else:
-                won_now = cur_alive & (~bad_now) & (fl_c > floor)
+                won_now = cur_alive & (~bad_now) & (~done_np) & (mode == 5) & (fl_c == floor + 1)
 
             if np.any(won_now):
                 for idx in np.flatnonzero(won_now):
@@ -533,21 +606,30 @@ def run_style_worker(args_tuple):
                 continue
 
             ok = False
-            for attempt in range(3):
-                z_acts, end_rec, z_info, ok = search_floor(
+            trans_acts = np.zeros(0, dtype=np.int16)
+            next_start_rec = None
+            for attempt in range(5):
+                z_acts, end_rec, z_info, ok_s = search_floor(
                     env, style, fl, cur_rec,
                     phase_a_max_s=phase_a_s, phase_b_s=phase_b_s,
                     seed=seed + attempt * 7919,
                 )
-                if ok:
-                    break
-                print(f'[sb:{style:14s}] F{fl+1:02d} retry {attempt+1}/3...', flush=True)
+                if not ok_s:
+                    print(f'[sb:{style:14s}] F{fl+1:02d} retry {attempt+1}/5...', flush=True)
+                    continue
+                if fl < N_FLOORS - 1:
+                    try:
+                        trans_acts, next_start_rec = build_transition_actions(end_rec, fl + 1, lib_path)
+                    except RuntimeError as te:
+                        print(f'[sb:{style:14s}] F{fl+1:02d} transition retry {attempt+1}/5 ({te})...', flush=True)
+                        continue
+                ok = True
+                break
 
             if not ok:
-                raise RuntimeError(f'[{style}] Failed to clear F{fl+1:02d} after 3 attempts')
+                raise RuntimeError(f'[{style}] Failed to clear F{fl+1:02d} after 5 attempts')
 
             if fl < N_FLOORS - 1:
-                trans_acts, next_start_rec = build_transition_actions(end_rec, fl + 1, lib_path)
                 z_full = np.concatenate([z_acts, trans_acts])
                 np.save(ckpt_acts, z_full)
                 np.savez(ckpt_end, **next_start_rec)
