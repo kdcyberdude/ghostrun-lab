@@ -18,7 +18,8 @@ import contract  # noqa: E402
 import reward as R  # noqa: E402
 
 GAMES = ['smb', 'pacman', 'excitebike', 'contra', 'castlevania', 'gradius', 'zelda', 'tetris', 'tecmobowl', 'kage',
-         'finalmission', 'punchout']
+         'finalmission', 'punchout',
+         'adventureisland', 'bomberman', 'chipndale', 'superc', 'supertank', 'tinytoon', 'snowbros']
 OUT = ROOT / 'rl' / 'csrc' / 'reward10_consts.h'
 
 
@@ -84,10 +85,32 @@ def build() -> str:
           f'constexpr double kTecmoPxPerYard = {hx(t.PX_PER_YARD)};',
           f'constexpr int kTecmoGoalX = {t.GOAL_X};',
           f'constexpr double kFinalBossUnits = {hx(f.BOSS_UNITS)};',
+          f'constexpr double kFinalMidUnits = {hx(f.MID_UNITS)};',
+          'constexpr int kFinalStageTicks[5] = {' + ', '.join(str(v) for v in f.STAGE_TICKS) + '};',
           f'constexpr double kPunchProgressUnit = {hx(p.PROGRESS_UNIT)};',
           'constexpr int kZeldaItemAddr[] = {' + ', '.join(f'0x{a:X}' for a in z.ITEMS) + '};',
           'constexpr int kZeldaItemCap[] = {' + ', '.join(str(v) for v in z.ITEMS.values()) + '};',
           f'constexpr int kZeldaNumItems = {len(z.ITEMS)};', '']
+    # New 6 games constants (adventureisland, chipndale, superc, supertank, bomberman, tinytoon)
+    ai, cnd, sc = mods['adventureisland'], mods['chipndale'], mods['superc']
+    cnd_segs, cnd_index = [], []
+    for a in cnd.AREA_ORDER:
+        segs, total = cnd.SEGMENTS[a]
+        cnd_index.append(f'    {{{a}, {len(cnd_segs)}, {len(segs)}, {hx(cnd.AREA_START[a])}}},')
+        for (x0, y0, x1, y1, Ln, acc) in segs:
+            cnd_segs.append(f'    {{{hx(x0)}, {hx(y0)}, {hx(x1)}, {hx(y1)}, {hx(Ln)}, {hx(acc)}}},')
+    L += [f'constexpr double kAiBossShare = {hx(ai.BOSS_SHARE)};',
+          f'constexpr double kAiProgressUnit = {hx(ai.PROGRESS_UNIT)};',
+          f'constexpr double kSuperCBossUnits = {hx(sc.BOSS_UNITS)};',
+          'struct CndRoute { int area, first, count; double area_start; };',
+          f'constexpr int kCndNumRoutes = {len(cnd_index)};',
+          f'constexpr KageSeg kCndSegs[{len(cnd_segs)}] = {{', *cnd_segs, '};',
+          f'constexpr CndRoute kCndRoutes[{len(cnd_index)}] = {{', *cnd_index, '};',
+          f'constexpr double kCndRouteLen = {hx(cnd.ROUTE_LEN)};',
+          f'constexpr double kCndLookahead = {hx(cnd.LOOKAHEAD)};',
+          f'constexpr double kCndMaxOff = {hx(cnd.MAX_OFF)};',
+          f'constexpr double kCndBossShare = {hx(cnd.BOSS_SHARE)};',
+          f'constexpr double kCndAreaPx = {hx(cnd.AREA_PX)};', '']
     # SMB maze guide (smb.MAZE_GUIDE): per level its area pointer and a run of segments in kSmbGuideSegs
     smb = mods['smb']
     g_rows, g_index = [], []
