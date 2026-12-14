@@ -19,6 +19,7 @@ data and resume stays exact. --lag 0 is plain sequential PPO.
 from __future__ import annotations
 
 import argparse
+from copy import deepcopy
 import ctypes
 import dataclasses
 import json
@@ -36,23 +37,47 @@ import torch.nn.functional as F
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from model import Policy, HLGauss, pack, unpack, count_params, SIZES, PARTS  # noqa: E402
-from rlenv import RlEnv, GAMES, END_NAMES, rom_path  # noqa: E402
+from rlenv import RlEnv, GAMES, END_NAMES, PART_NAMES, rom_path  # noqa: E402
 from diversity import Diversity, N_FEAT  # noqa: E402
 from novelty import RND, H as RND_H, W as RND_W  # noqa: E402
 from curiosity import Curiosity, OUT as CUR_OUT  # noqa: E402
 from level_plan import LevelPlan  # noqa: E402
-from places import DOOR_GRACE, DOOR_REPLAY, Places  # noqa: E402
+from places import DOOR_GRACE, DOOR_REPLAY, Places, picture_key_parameters, picture_place_key  # noqa: E402
 from outcome import EVENTS as EVENTS_, Outcome  # noqa: E402
 from trybonus import TryBonus  # noqa: E402
-from ramnovelty import RamNovelty  # noqa: E402
+from ramnovelty import RamNovelty, WARMUP as RAM_NOVELTY_WARMUP  # noqa: E402
 from situation import Situations  # noqa: E402
 from stuck import StuckSearch  # noqa: E402
 
 SIT_K = 2      # situations staged per step and unit (rl/places.py var_k)
 from grid_reward import GridReward  # noqa: E402
+from play_styles import (KAGE_FAILURE_COST, V2_FACTORS, kage_failure_penalty, kage_outcome,  # noqa: E402
+                         kage_place_keys, kage_progress, kage_task_reward, style_names, style_scorer)
+from progress_reward import no_progress_penalty  # noqa: E402
 from routes import Routes  # noqa: E402
-from coverage import Coverage, RomMap, smb_block_keys, smb_height, smb_keys  # noqa: E402
+from coverage import Coverage, RomMap, kage_camera_jumps, smb_block_keys, smb_height  # noqa: E402
 import slots as slotlib  # noqa: E402
+
+LEVEL_PART, DAMAGE_PART, WIN_PART = (PART_NAMES.index(name) for name in ('level', 'damage', 'win'))
+
+
+def outcome_reward(parts):
+    return parts[:, LEVEL_PART:DAMAGE_PART + 1].sum(dim=1) + parts[:, WIN_PART]
+
+
+def task_return_reward(shaping, level, end, done, scale, gamma):
+    """Shared outcome contract: level advance, clear, win, or game over.
+    Bound the discounted absolute shaping return to half a milestone at every state.
+    """
+    if scale <= 0 or not 0 <= gamma < 1:
+        raise ValueError('task return needs positive scale and discount in [0, 1)')
+    limit = 0.5 * scale * (1 - gamma)
+    exploration = limit * torch.tanh(shaping / limit)
+    milestone = level | (done & (end == 6))
+    win = done & (end == 2)
+    loss = done & (end == 1)
+    outcome = torch.where(win, 2.0, milestone.float()) - loss.float()
+    return exploration + scale * outcome, outcome
 
 
 @dataclasses.dataclass
@@ -66,6 +91,9 @@ class Config:
     lr: float = 2.5e-4
     adam_eps: float = 1e-5
     gamma: float = 0.995
+    task_outcome_scale: float = 0.0  # opt-in bounded shaping plus direct credit for observed game outcomes
+    outcome_reward: int = 0          # train on native level, death, damage and win signals
+    outcome_episode_limit: int = 20000  # fixed power-on decision cap in outcome mode
     grid_exploration: int = 0         # opt-in bounded world-grid reward (SMB initially); replaces reward10 shaping
     attempt_limit: int = 4000        # grid mode and routes: first death / level clear / this many decisions
     grid_history_scale: float = 1.0  # prior visits per familiarity unit; env count makes decay invariant to parallelism
@@ -74,9 +102,7 @@ class Config:
     grid_cell_size: int = 32         # world-grid pixels per cell; 8 selects the finer coverage grid
     grid_stagnation_quadratic: int = 0  # coverage: 8-decision grace, quadratic ramp to .001 at 16 decisions
     grid_persistent_visits: int = 0   # only cells absent from shared lifetime history earn exploration bonuses
-    coverage: int = 0                 # 1 (SMB): the only reward is +1 per camera position new in the episode
-                                      # (rl/coverage.py); the env's reward10 reward is ignored, warp zones do not end
-                                      # the episode, and the graphs compare the found positions with the ROM's map
+    coverage: int = 0                 # (SMB/Kage) pay for first visits to camera cells and optional player blocks
     ram_io: int = 0                   # 1: the 2 KB RAM is a policy input and the next decision's RAM changes are
                                       # predicted (auxiliary loss, rl/model.py ram_logits)
     ram_coef: float = 0.5             # weight of that loss (nats per RAM byte, summed over its 8 bits); 0 = RAM stays an
@@ -94,9 +120,10 @@ class Config:
     # out well. Generic: no game data. Off in test plays.
     explore_eps: float = 0.0          # chance per decision to start a held random move (0 = off)
     explore_after: int = 100          # ... only after this many decisions without a paying step
-    explore_pay: float = 0.5          # a step pays if its reward is at least this
+    explore_pay: float = 0.5          # minimum paying reward; zero requires a strictly positive reward
     explore_min: int = 8              # hold length in decisions, log-uniform between min and max
     explore_max: int = 64
+    explore_policy: int = 0          # seed a learner's hold with its own sampled movement and attack
     explore_adv_min: float = 2.0      # a held step enters the policy loss if its normalised advantage exceeds this
     # Explorers (2026-11-19): the 8-4 floating pipe needs Down at one spot Mario already reaches; nothing paid for an
     # untried move at a known place. With explore_count, a fixed share (explore_share) of each game's consoles are
@@ -120,7 +147,8 @@ class Config:
     ram_novelty: float = 0.0          # > 0 (2026-11-20, user design): reward a change of the game's RAM never seen at
                                       # this screen: per changed byte weight min(1, .01 / its change rate) x
                                       # 1 / sqrt(1 + times seen (screen, byte, new value)), summed, capped at 1, times
-                                      # this (rl/ramnovelty.py); computed once per rollout from the stored RAM
+                                      # this (rl/ramnovelty.py); uses the camera key in coverage mode or a coarse picture key
+    ram_novelty_warmup: int = RAM_NOVELTY_WARMUP
     situations: int = 0               # > 0 (2026-11-20, user design): this many extra place slots for rare SITUATIONS:
                                       # the same spot in an unusual state of the world (a progress byte of the RAM
                                       # away from its usual value) or standing where the others only fly past
@@ -136,6 +164,9 @@ class Config:
     max_grad_norm: float = 0.5
     ret_beta: float = 0.995           # EMA of per-game return mean / second moment
     moods: int = 0                    # K > 0: random mood per episode (policy input) + judge bonus + quality gate
+    play_styles: str = ''             # kage or kage-v2: named, episode-conditioned objectives using the mood input
+    place_seeds: str = ''             # verified coordinate-keyed Kage places from split_route.py
+    style_weights: str = ''           # warm-start kage-v2 from a pixel policy with no styles, fresh optimizer
     div_coef: float = 1e-4            # diversity bonus per step: div_coef * (log q(mood | reward parts) + log K)
     div_margin: float = 0.1           # a mood earns the bonus while its average return >= best - margin*max(|best|,1)
     int_coef: float = 0.0             # > 0: curiosity bonus (rl/novelty.py, RND on the newest picture): reward +=
@@ -159,9 +190,10 @@ class Config:
     only_levels: str = ''             # e.g. '15,27,30': every episode starts at one of these saved levels (by failure)
     routes: str = ''                  # directory of routes (rl/explore.py): every episode is one attempt at a level,
                                       # started by the backward curriculum over the level's route (rl/routes.py)
+    route_time_balance: int = 0      # use --level-starts as a decision share with the route curriculum
     route_slots: int = 2048           # room for route states
     init_from: str = ''               # a new run starts from this checkpoint's weights, optimizer and return statistics
-    entrances: str = ''               # ... and from this entrance archive (.npy; rl/explore.py writes one)
+    entrances: str = ''               # saved stage entrances (.npy); on resume add newly discovered stages only
     episode_level_end: int = -1       # optional native level-clear episode boundary; no extra reward
     place_k: int = 4                  # new places staged per game per step
     place_per_level: int = 128        # place slots one level may hold
@@ -193,6 +225,10 @@ class Config:
     per_game_rollout: int = 1         # CUDA: each game plays its rollout on its own stream at its own pace
     imitate: float = 0.0              # > 0 (with stuck_search): weight of the imitation loss on teacher tries
                                       # (rl/stuck.py TEACHER TRIES: the search's buttons, pressed by the trainer)
+    teacher_route: str = ''           # exact search replay or directory of replays used for imitation
+    teacher_weight: float = 0.1       # weight on the route loss when an imitation batch is included
+    teacher_full_stage: int = 0       # supervise replay windows throughout each verified stage
+    teacher_anchor: str = ''          # successful replays and a frozen policy reference.pt for retention
     stuck_search: int = 0             # 1: stuck -> search -> hand-off (user design 2026-11-21, rl/stuck.py,
                                       # rl/stucksearch.py): a level with no new block for stuck_decisions learner
                                       # decisions is searched by a CPU process; its finds become hand-off starts
@@ -411,6 +447,7 @@ class Buffers:
         self.b_prev = torch.zeros(T + 1, 5, N, dtype=torch.long, device=dev)  # previous move parts
         self.b_start = torch.zeros(T + 1, N, dtype=torch.bool, device=dev)    # episode starts at this step
         self.b_cell = torch.full((T + 1, N), -1, dtype=torch.int64, device=dev)
+        self.b_novelty_place = None
         self.b_parts = torch.zeros(T, 5, N, dtype=torch.long, device=dev)
         self.b_logp = torch.zeros(T, N, device=dev)
         self.b_forced = torch.zeros(T, N, dtype=torch.bool, device=dev)   # a held random move (explore_eps)
@@ -419,15 +456,17 @@ class Buffers:
         self.b_start0 = None                    # ... of a learner game from a level start (rl/stuck.py; coverage bcount0)
         self.b_val = torch.zeros(T + 1, N, device=dev)
         self.b_rew = torch.zeros(T, N, device=dev)
+        self.b_progressed = None            # verified progress events for a named-style game
         self.b_done = torch.zeros(T, N, dtype=torch.bool, device=dev)
         self.b_info = torch.zeros(T, N, 8, device=dev)
         self.b_slvl = torch.zeros(T, N, dtype=torch.int32, device=dev)  # finished episode's start level (-1 power-on)
+        self.b_route_source = None            # starting slot of each decision, when tracking origins
         self.b_lnow = torch.zeros(T, N, dtype=torch.int32, device=dev)  # level after each decision (-1 unknown)
         self.b_lev = torch.zeros(T, N, dtype=torch.bool, device=dev)    # a new level was reached at this decision
         self.b_rollback = torch.zeros(T, N, dtype=torch.bool, device=dev)
         self.h0 = torch.zeros(N, core, device=dev)
 
-    FIRST = ('b_emph', 'b_masks', 'b_tl', 'b_prev', 'b_start', 'b_cell', 'b_ram')  # step-0 entries carried over
+    FIRST = ('b_emph', 'b_masks', 'b_tl', 'b_prev', 'b_start', 'b_cell', 'b_ram', 'b_novelty_place')
 
     def handoff_from(self, other, T):
         for k in self.FIRST:
@@ -459,6 +498,17 @@ class Trainer:
         self.run = Path(cfg.run)
         self.run.mkdir(parents=True, exist_ok=True)
         games = cfg.games.split(',')
+        self.style_names = style_names(cfg.play_styles) if cfg.play_styles in ('kage', 'kage-v2') else ()
+        if cfg.play_styles:
+            if (not self.style_names or games != ['kage'] or not 0 <= cfg.gamma < 1
+                    or cfg.moods not in (0, len(self.style_names)) or cfg.outcome_reward or cfg.task_outcome_scale
+                    or cfg.coverage or cfg.grid_exploration):
+                raise ValueError('Kage styles need Kage only, gamma < 1, and their own reward and mood configuration')
+            cfg.moods, cfg.div_coef = len(self.style_names), 0.0
+        if cfg.place_seeds and (cfg.play_styles != 'kage-v2' or cfg.places <= 0):
+            raise ValueError('--place-seeds needs kage-v2 with a shared places archive')
+        if cfg.style_weights and (cfg.play_styles != 'kage-v2' or cfg.init_from or cfg.ram_io):
+            raise ValueError('--style-weights needs kage-v2, pixel input, and no --init-from')
         if cfg.grid_coverage and (not cfg.grid_exploration or cfg.grid_regions or cfg.attempt_limit > 5000):
             raise ValueError('grid coverage needs grid-exploration=1, grid-regions=0, attempt-limit<=5000')
         if cfg.grid_exploration:
@@ -467,6 +517,8 @@ class Trainer:
                 raise ValueError('grid mode needs SMB, gamma=1, moods>0, lag=0, places=0, int/div-coef=0, single rank')
         if cfg.routes and (len(games) != 1 or cfg.places or cfg.grid_exploration or self.ddp):
             raise ValueError('routes need one game, places=0, no grid mode, single rank')
+        if cfg.route_time_balance and (not cfg.routes or not 0.0 < cfg.level_starts <= 1.0):
+            raise ValueError('--route-time-balance needs --routes and a positive --level-starts share at most 1')
         units = max(1, cfg.rollout_split)
         cap = cfg.level_cap + (cfg.places + cfg.steps * units * cfg.place_k if cfg.places > 0 else 0) + \
             (cfg.route_slots if cfg.routes else 0)
@@ -492,6 +544,8 @@ class Trainer:
                          dropout=bool(cfg.dropout), level_cap=cap, level_slots=cfg.level_cap, guide_discount=cfg.gamma)
         self.level_plan = LevelPlan(self.env.games, cfg.level_cap, 0.98 ** (cfg.steps / 16)) if cfg.level_cap > 0 else None
         self.N, self.T = self.env.n, cfg.steps
+        self.styles = style_scorer(cfg.play_styles, self.N, self.dev, cfg.gamma) if cfg.play_styles else None
+        self.kage_places = cfg.play_styles == 'kage-v2' and cfg.places > 0
         self.grid = GridReward(self.N, self.dev, history_scale=cfg.grid_history_scale,
                                regional=bool(cfg.grid_regions), coverage=bool(cfg.grid_coverage),
                                cell_size=cfg.grid_cell_size,
@@ -501,13 +555,22 @@ class Trainer:
             self.env.set_grid_attempts(cfg.attempt_limit, cfg.grid_cell_size)
         if cfg.episode_level_end >= 0:
             self.env.set_episode_level_end(cfg.episode_level_end)
-        if cfg.coverage and (games != ['smb'] or cfg.routes or self.grid is not None or self.ddp):
-            raise ValueError('coverage needs --games smb, no routes, no grid mode, single rank')
-        if cfg.coverage or cfg.ram_io:
+        if cfg.outcome_reward:
+            self.env.set_episode_limit(cfg.outcome_episode_limit)
+        self.kage_coverage = bool(cfg.coverage and games == ['kage'])
+        if cfg.coverage and (games not in (['smb'], ['kage']) or cfg.routes or self.grid is not None or self.ddp):
+            raise ValueError('coverage needs one supported game, no routes, no grid mode, single rank')
+        if self.kage_coverage:
+            if cfg.places or cfg.episode_level_end >= 0 or cfg.outcome_episode_limit <= 0:
+                raise ValueError('Kage coverage plays across stage changes with an episode cap and no places')
+            self.env.set_episode_limit(cfg.outcome_episode_limit)
+        if cfg.ram_novelty > 0 and (len(games) != 1 or self.ddp or cfg.ram_novelty_warmup < 0):
+            raise ValueError('RAM novelty needs one game, one rank, and a nonnegative warmup')
+        if cfg.coverage or cfg.ram_io or cfg.ram_novelty > 0 or self.styles is not None:
             self.env.bind_ram(range(2048))
-        self.cov = Coverage(self.N, self.dev, cfg.rarity, cfg.blocks, cfg.block_half) if cfg.coverage else None
-        self.cov_ref = RomMap(rom_path('smb'), self.dev) if cfg.coverage else None
-        if cfg.coverage:
+        self.cov = Coverage(self.N, self.dev, cfg.rarity, cfg.blocks, cfg.block_half, game=games[0]) if cfg.coverage else None
+        self.cov_ref = RomMap(rom_path('smb'), self.dev) if cfg.coverage and not self.kage_coverage else None
+        if self.cov_ref is not None:
             self.env.set_allow_skip(True)
         self.cov_stats = None
         self.tb = None
@@ -515,8 +578,14 @@ class Trainer:
             from torch.utils.tensorboard import SummaryWriter
             self.tb = SummaryWriter(str(self.run / 'tb'))
         self.routes = None                # made in train(), once the env's saved slots are loaded
+        self.route_teacher = None
+        self.route_anchor = self.route_reference = None
+        self.route_anchor_cache = {}
         if cfg.routes:
             self.env.set_attempts(cfg.attempt_limit)
+        if self.kage_places:
+            self.env.set_attempts(cfg.attempt_limit)
+            self.env.set_restore_exact()
         assert self.N == n_env
         self.places = Places(len(self.env.games), self.N, cfg.level_cap, cfg.places, cfg.place_k, cfg.steps, units,
                              cfg.place_per_level, self.dev, cfg.seed * 1000 + self.rank,
@@ -541,20 +610,21 @@ class Trainer:
         self.model = Policy(core=cfg.core, moods=cfg.moods, ram=bool(cfg.ram_io)).to(self.dev)
         self.div = Diversity(cfg.moods, self.N, self.game_of_env, cfg.seed * 1000 + self.rank, self.dev,
                              coef=cfg.div_coef, margin=cfg.div_margin) if cfg.moods else None
+        if self.styles is not None:
+            # Small pilots should exercise every style before the first reset.
+            self.div.mood.copy_((self.div.env_idx + cfg.seed + self.rank) % cfg.moods)
         self.rnd = RND(self.dev, cfg.seed * 1000 + self.rank, coef=cfg.int_coef) if cfg.int_coef > 0 else None
         if cfg.curiosity > 0 and self.ddp:
             raise ValueError('--curiosity is single-GPU (its heads have their own optimizer, not synced across ranks)')
         self.cur = Curiosity(self.N, cfg.core, self.dev, cfg.seed * 1000 + self.rank, cfg.curiosity, cfg.cur_heads,
                              cfg.cur_clip, lr=cfg.lr) if cfg.curiosity > 0 else None
-        if cfg.outcome > 0 and (self.ddp or cfg.places <= 0):
-            raise ValueError('--outcome is single-GPU and needs --places (its jump event is the places door jump)')
+        if cfg.outcome > 0 and (self.ddp or (cfg.places <= 0 and not self.kage_coverage)):
+            raise ValueError('--outcome is single-GPU and needs --places or Kage coverage')
         self.out = Outcome(cfg.core, self.dev, cfg.outcome, lr=cfg.lr) if cfg.outcome > 0 else None
         if cfg.try_bonus > 0 and not cfg.explore_count:
             raise ValueError('--try-bonus needs --explore-count (place keys of every console)')
         self.tryb = TryBonus(cfg.try_bonus, self.dev) if cfg.try_bonus > 0 else None
-        if cfg.ram_novelty > 0 and not cfg.coverage:
-            raise ValueError('--ram-novelty needs --coverage (stored RAM + the screen key)')
-        self.ramnov = RamNovelty(cfg.ram_novelty, self.dev) if cfg.ram_novelty > 0 else None
+        self.ramnov = RamNovelty(cfg.ram_novelty, self.dev, cfg.ram_novelty_warmup) if cfg.ram_novelty > 0 else None
         if self.cuda:
             self.model = self.model.to(memory_format=torch.channels_last)
         if self.ddp:  # same initial weights on every rank
@@ -581,9 +651,19 @@ class Trainer:
         regions = 2 if cfg.lag else 1
         mb = min(cfg.minibatch_envs, N)
         self.obs = HostObs(self.env.lib, T, N, d, mb, regions, cfg.obs_slots, cfg.obs_pack6) if (cfg.obs_host and self.cuda) else DeviceObs(T, N, d, regions)
-        self.bufs = [Buffers(r, T, N, cfg.core, d, cfg.moods, cfg.int_coef > 0, bool(cfg.coverage or cfg.ram_io),
+        self.bufs = [Buffers(r, T, N, cfg.core, d, cfg.moods, cfg.int_coef > 0, bool(cfg.coverage or cfg.ram_io or self.ramnov or self.styles),
                              cfg.curiosity > 0, cfg.outcome > 0, cfg.try_bonus > 0)
                      for r in range(regions)]
+        if self.styles is not None:
+            for bb in self.bufs:
+                bb.b_progressed = torch.empty_like(bb.b_done)
+        if self.ramnov is not None and self.cov is None:
+            self.novelty_lum, self.novelty_mult = picture_key_parameters(d, cfg.seed)
+            for bb in self.bufs:
+                bb.b_novelty_place = torch.empty_like(bb.b_cell)
+        if cfg.route_time_balance or self.kage_places:
+            for bb in self.bufs:
+                bb.b_route_source = torch.empty_like(bb.b_slvl)
         if cfg.stuck_search:
             for bb in self.bufs:
                 bb.b_prac = torch.zeros(T, N, dtype=torch.bool, device=d)
@@ -675,6 +755,12 @@ class Trainer:
         self.ret_seen += s[0]
 
     # ---------------- rollout ----------------
+    def record_novelty_place(self, b, t, sl):
+        obs = self.obs.slot(b.r, t)[sl, -1]
+        level = self.env.level_now[sl]
+        key = picture_place_key(obs, b.b_emph[t, sl, -1], level, self.novelty_lum, self.novelty_mult, stride=8)
+        b.b_novelty_place[t, sl] = torch.where(level >= 0, key & 0x7fffffffffffffff, -1)
+
     def encode_chunks(self, obs, emph, tl, prev, mood=None, ram=None):
         C = self.cfg.infer_chunk
         return torch.cat([self.actor_enc(obs[a:a + C], emph[a:a + C], tl[a:a + C], [p[a:a + C] for p in prev],
@@ -685,16 +771,20 @@ class Trainer:
         b = self.bufs[self.nb]
         self.env.bind_obs(self.obs.slot(b.r, 0), b.b_emph[0])
         if self.routes is not None:
-            self.apply_level_plan()       # the very first episodes start from saved slots too
+            self.apply_level_plan(initial=True)       # allocate the initial envs before correcting future resets
         self.env.start()
         b.b_masks[0].copy_(self.env.masks)
         b.b_tl[0].copy_(self.env.timeline)
         b.b_start[0].fill_(True)
         b.b_cell[0].copy_(self.env.cells)
+        if b.b_novelty_place is not None:
+            self.record_novelty_place(b, 0, slice(None))
         if b.b_ram is not None:
             b.b_ram[0].copy_(self.env.ram)
         if self.cov is not None:
             self.cov.begin(self.env.ram)
+        if self.styles is not None:
+            self.styles.visit(self.env.ram, b.b_start[0])
 
     def refresh_actor(self):
         """Behaviour policy for the next rollout := the current weights and value statistics."""
@@ -721,6 +811,23 @@ class Trainer:
             self.rollout_per_game(b)
         else:
             self.rollout(b)
+        if self.styles is not None:
+            end = b.b_info[..., 2]
+            milestone, failed = kage_outcome(b.b_done, end, b.b_lev)
+            b.b_rew -= no_progress_penalty(b.b_progressed | milestone, b.b_done, self.cfg.gamma, KAGE_FAILURE_COST)
+            b.b_rew -= kage_failure_penalty(end, failed)
+            is_v2 = self.cfg.play_styles == 'kage-v2'
+            sums = torch.zeros(len(self.style_names), len(V2_FACTORS) + 1, device=self.dev) if is_v2 else None
+            for t in range(self.T):
+                preference, _ = self.styles.preference(b.b_ram[t], b.b_ram[t + 1], b.b_done[t],
+                                                       milestone[t], b.b_mood[t])
+                b.b_rew[t] += preference
+                if is_v2:
+                    features = torch.cat((self.styles.last_factors, self.styles.last_score[:, None]), dim=1)
+                    membership = (b.b_mood[t, :, None] == torch.arange(len(self.style_names), device=self.dev))
+                    sums += (membership & milestone[t, :, None]).float().T @ features
+            if is_v2:
+                b.style_clear_sums = sums
         if self.grid is not None:
             reward, self.grid_stats = self.grid.apply(b.b_cell, b.b_done, b.b_rew, b.b_mood,
                                                      self.cfg.moods, b.b_info)
@@ -728,9 +835,13 @@ class Trainer:
         if self.cov is not None:
             b.b_rew.copy_(self.cov.apply(b.b_ram, b.b_done, b.b_prac, b.b_start0))
             self.cov_stats = self.cov.stats(self.cov_ref)
+            if self.kage_coverage and self.out is not None:
+                jump = kage_camera_jumps(b.b_ram, b.b_done) & ((b.b_ev & 1) == 0)
+                b.b_ev |= jump.to(torch.uint8) << 4
         if self.ramnov is not None:
-            rr = self.ramnov.apply(b.b_ram, b.b_done, lambda r: smb_keys(r) >> 4, ~self.x_explorer)
-            self.rn_stats = dict(self.ramnov.stats(), share=float(rr.sum() / (b.b_rew.sum() + rr.sum()).clamp_min(1e-8)))
+            place = b.b_novelty_place if self.cov is None else lambda r: self.cov.camera_keys(r) >> 4
+            rr = self.ramnov.apply(b.b_ram, b.b_done, place, ~self.x_explorer)
+            self.rn_stats = dict(self.ramnov.stats(), share=float(rr.sum() / (b.b_rew.abs().sum() + rr.sum()).clamp_min(1e-8)))
             b.b_rew += rr
         if self.sit is not None:
             self.sit.end_rollout(b.b_ram, b.b_done, ~self.x_explorer)
@@ -738,7 +849,8 @@ class Trainer:
             self.try_stats = dict(self.tryb.stats(), share=float(b.b_try.sum() / (b.b_rew.sum() + b.b_try.sum()).clamp_min(1e-8)))
             b.b_rew += b.b_try
         if self.cfg.explore_eps > 0:    # decisions since the last paying step (the rollout counted every step up)
-            pay = (b.b_rew >= self.cfg.explore_pay) | b.b_done
+            threshold = self.cfg.explore_pay
+            pay = (b.b_rew >= threshold if threshold != 0 else b.b_rew > 0) | b.b_done
             last = torch.where(pay, torch.arange(self.T, device=self.dev)[:, None], -1).amax(0)
             since = self.T - 1 - last
             restart = b.b_done.gather(0, last.clamp_min(0)[None])[0] & (last >= 0)   # the last event is a new episode
@@ -843,15 +955,22 @@ class Trainer:
             self.x_cstarts += fresh.sum()
         zero = torch.zeros_like(dpad)
         new = torch.stack([dpad, ab[0], ab[1], zero, zero])
+        if cfg.explore_policy:
+            new = torch.where(self.x_explorer[sl], new, torch.stack([*parts[:3], zero, zero]))
         xp = torch.where(start, new, xp)
         hold = torch.where(start, length, hold)
         # a hold may teach the policy (when it paid off) only if it began in a drought, on a learner
         self.x_stuck[sl] = torch.where(start, (d >= cfg.explore_after) & ~self.x_explorer[sl], self.x_stuck[sl])
-        legal = torch.ones_like(start)
-        for k, (a, _) in enumerate(PARTS[:3]):      # dropout can take a held input away: the hold ends
-            legal &= masks[:, a:].gather(1, xp[k][:, None]).squeeze(1) > 0
+        available = [masks[:, a:b].gather(1, xp[k][:, None]).squeeze(1) > 0
+                     for k, (a, b) in enumerate(PARTS[:3])]
+        legal = available[0] & available[1] & available[2]
+        held = list(xp)
+        if cfg.explore_policy:
+            # A brief mask change can replace one component without interrupting the chosen move.
+            legal |= ~self.x_explorer[sl]
+            held[:3] = [torch.where(ok, component, sampled) for ok, component, sampled in zip(available, xp, parts)]
         active = (hold > 0) & legal
-        out = [torch.where(active, xp[k], parts[k]) for k in range(5)]
+        out = [torch.where(active, component, sampled) for component, sampled in zip(held, parts)]
         logp = torch.where(active, m.evaluate(h, masks, out)[0], logp)
         self.x_parts[:, sl] = xp
         self.x_hold[sl] = torch.where(active, hold - 1, torch.zeros_like(hold))
@@ -899,12 +1018,19 @@ class Trainer:
                 b.b_prac[t] = self.stuck.practising(slice(None))
                 b.b_start0[t] = self.stuck.from_start(slice(None))
             env.actions.copy_(pack(parts))
+            if b.b_route_source is not None:
+                b.b_route_source[t].copy_(env.cur_start)
             self.obs.before_write(t)
             env.bind_obs(self.obs.slot(b.r, t + 1), b.b_emph[t + 1])
             env.step()
             self.obs.saved(b.r, t + 1)
-            b.b_rew[t] = env.reward
+            b.b_rew[t] = (kage_task_reward(env.parts) if self.styles is not None else
+                          outcome_reward(env.parts) if self.cfg.outcome_reward else env.reward)
+            if b.b_progressed is not None:
+                b.b_progressed[t] = kage_progress(env.parts)
             b.b_cell[t + 1] = env.cells
+            if b.b_novelty_place is not None:
+                self.record_novelty_place(b, t + 1, slice(None))
             if b.b_ram is not None:
                 b.b_ram[t + 1] = env.ram
             b.b_rollback[t] = (env.events & 64) != 0
@@ -922,6 +1048,8 @@ class Trainer:
             if self.places is not None:
                 for gi, gsl in enumerate(env.game_slices()):
                     bk = smb_block_keys(env.ram[gsl]) if self.cfg.blocks > 0 else None
+                    if self.kage_places:
+                        bk = kage_place_keys(env.ram[gsl], self.styles.bosses)
                     self.places.step(env, t, gi, 0, 0, gsl, self.obs.slot(b.r, t + 1)[gsl, 3], b.b_emph[t + 1, gsl, 3],
                                      env.level_now[gsl], env.progress_now[gsl], done[gsl], bk,
                                      (~self.x_explorer[gsl] & ~self.prac(gsl)) if self.cfg.explore_count else None,
@@ -935,7 +1063,8 @@ class Trainer:
                 if self.x_tried is not None:
                     self.x_key.copy_(self.places.b_key[t])
             if self.out is not None:
-                b.b_ev[t] = Outcome.events(env.parts, self.places.jump_now)
+                jump = self.places.jump_now if self.places is not None else torch.zeros_like(done)
+                b.b_ev[t] = Outcome.events(env.parts, jump)
             b.b_masks[t + 1].copy_(env.masks)
             b.b_tl[t + 1].copy_(env.timeline)
             b.b_start[t + 1] = done
@@ -944,6 +1073,7 @@ class Trainer:
             b.b_slvl[t] = env.start_level
             if env.level_cap > 0:
                 b.b_lnow[t] = env.level_now
+            if env.level_cap > 0 or self.cfg.task_outcome_scale or self.styles is not None:
                 b.b_lev[t] = env.parts[:, 1] > 0
         with self.autocast():
             z = self.encode_chunks(self.obs.slot(b.r, T), b.b_emph[T], b.b_tl[T], list(b.b_prev[T]),
@@ -1020,12 +1150,19 @@ class Trainer:
                         b.b_prac[t, sl] = self.stuck.practising(sl)
                         b.b_start0[t, sl] = self.stuck.from_start(sl)
                     env.actions[sl] = pack(parts)
+                    if b.b_route_source is not None:
+                        b.b_route_source[t, sl].copy_(env.cur_start[sl])
                     self.obs.before_write_game(gi, t)
                     ug, ua, un, _ = self.units[gi]
                     env.step_range(ug, ua, un, self.obs.slot(b.r, t + 1), b.b_emph[t + 1])
                     self.obs.saved_game(b.r, t + 1, gi, sl)
-                    b.b_rew[t, sl] = env.reward[sl]
+                    b.b_rew[t, sl] = (kage_task_reward(env.parts[sl]) if self.styles is not None else
+                                     outcome_reward(env.parts[sl]) if self.cfg.outcome_reward else env.reward[sl])
+                    if b.b_progressed is not None:
+                        b.b_progressed[t, sl] = kage_progress(env.parts[sl])
                     b.b_cell[t + 1, sl] = env.cells[sl]
+                    if b.b_novelty_place is not None:
+                        self.record_novelty_place(b, t + 1, sl)
                     if b.b_ram is not None:
                         b.b_ram[t + 1, sl] = env.ram[sl]
                     b.b_rollback[t, sl] = (env.events[sl] & 64) != 0
@@ -1042,6 +1179,8 @@ class Trainer:
                         b.b_fp[t, sl] = self.cur.fingerprint(self.obs.slot(b.r, t + 1)[sl, 3], b.b_emph[t + 1, sl, 3])
                     if self.places is not None:
                         bk = smb_block_keys(env.ram[sl]) if self.cfg.blocks > 0 else None
+                        if self.kage_places:
+                            bk = kage_place_keys(env.ram[sl], self.styles.bosses)
                         self.places.step(env, t, ug, self.unit_j[gi], ua, sl, self.obs.slot(b.r, t + 1)[sl, 3],
                                          b.b_emph[t + 1, sl, 3], env.level_now[sl], env.progress_now[sl], done, bk,
                                          (~self.x_explorer[sl] & ~self.prac(sl)) if self.cfg.explore_count else None,
@@ -1056,7 +1195,8 @@ class Trainer:
                         if self.x_tried is not None:
                             self.x_key[sl] = self.places.b_key[t, sl]
                     if self.out is not None:
-                        b.b_ev[t, sl] = Outcome.events(env.parts[sl], self.places.jump_now[sl])
+                        jump = self.places.jump_now[sl] if self.places is not None else torch.zeros_like(done)
+                        b.b_ev[t, sl] = Outcome.events(env.parts[sl], jump)
                     b.b_masks[t + 1, sl] = env.masks[sl]
                     b.b_tl[t + 1, sl] = env.timeline[sl]
                     b.b_start[t + 1, sl] = done
@@ -1065,6 +1205,7 @@ class Trainer:
                     b.b_slvl[t, sl] = env.start_level[sl]
                     if env.level_cap > 0:
                         b.b_lnow[t, sl] = env.level_now[sl]
+                    if env.level_cap > 0 or self.cfg.task_outcome_scale or self.styles is not None:
                         b.b_lev[t, sl] = env.parts[sl, 1] > 0
         for gi, sl in enumerate(slices):
             with torch.cuda.stream(self.game_streams[gi]):
@@ -1080,7 +1221,7 @@ class Trainer:
         self.h = torch.cat(hg)  # state after the last step (before the reset of step T's start)
         self.decisions += T * self.N * self.world
 
-    def apply_level_plan(self):
+    def apply_level_plan(self, initial=False):
         """Level-start shares and weights for this rollout, from the clear rates so far (rl/level_plan.py)."""
         if self.level_plan is None or self.cfg.level_starts <= 0:
             return
@@ -1089,7 +1230,16 @@ class Trainer:
         if self.routes is not None:
             g = self.env.games[0]
             only = [int(x) for x in self.cfg.only_levels.split(',')] if self.cfg.only_levels else sorted(saved[g])
-            self.env.set_level_plan(0, 1.0, self.routes.weights([l for l in only if l in saved[g]]))
+            levels = [l for l in only if l in saved[g]]
+            share = 1.0 if self.cfg.only_levels else self.cfg.level_starts
+            weights = self.routes.weights(levels) if levels else None
+            probability = share if levels else 0.0
+            if self.cfg.route_time_balance:
+                if weights is not None and not initial:
+                    limit = self.cfg.outcome_episode_limit if self.cfg.outcome_reward else self.cfg.attempt_limit
+                    probability = self.routes.restart_probability(weights, share, max(1, limit))
+                self.route_plan = dict(target_saved_share=share, restart_probability=probability)
+            self.env.set_level_plan(0, probability, weights)
             return
         for gi, g in enumerate(self.env.games):
             w, share = self.level_plan.plan(gi, saved[g], self.cfg.level_starts)
@@ -1130,6 +1280,11 @@ class Trainer:
         if self.routes is not None:
             self.routes.add(start, (info[:, 2] == 6) | (info[:, 2] == 2), info[:, 1])
             start = np.where(start >= 0, self.routes.level_of[start], -1)
+            if b.b_route_source is not None:
+                origins = np.bincount(b.b_route_source.cpu().numpy().ravel() + 2, minlength=self.routes.cap + 2)
+                saved = np.bincount(self.routes.level_of + 1, weights=origins[2:], minlength=self.routes.L + 1)[1:]
+                b.route_training = dict(self.route_plan, power_on=int(origins[1]), unknown=int(origins[0]),
+                                        saved=int(saved.sum()), by_level={i: int(n) for i, n in enumerate(saved) if n})
         games = self.game_of_env[e].cpu().numpy()
         self.episodes += [dict(game=GAMES[g], ret=float(row[0]), len=int(row[1]),
                                end=END_NAMES.get(int(row[2]), str(int(row[2]))), deaths=int(row[3]),
@@ -1310,6 +1465,9 @@ class Trainer:
             cur_target, cb = self.cur.prepare(b.b_fp, b.b_dis, b.b_done)
             rew = rew + cb
             cstats = (cb, rew)
+        if cfg.task_outcome_scale:
+            rew, task_events = task_return_reward(rew, b.b_lev, b.b_info[..., 2], b.b_done,
+                                                  cfg.task_outcome_scale, cfg.gamma)
         adv, ret = self.gae(b, rew)
         learner = ~self.x_explorer.unsqueeze(0).expand_as(b.b_forced)    # explorers' games never teach
         if cfg.adv_norm == 'game':
@@ -1352,7 +1510,11 @@ class Trainer:
                                                                 if ram_pred else []) + (['cur_loss'] if self.cur else []) + (['out_loss'] if self.out else []) + (['bc_loss', 'bc_logp'] if bw is not None else []) + ['kl_used']
         acc = torch.zeros(len(names), device=self.dev)
         kl_first, n = None, 0
+        teacher_acc, anchor_acc, teacher_n = None, None, 0
         mb = min(cfg.minibatch_envs, self.N)
+        teacher_interval = 16
+        teacher_batches = (cfg.epochs * (self.N // mb) + teacher_interval - 1) // teacher_interval
+        teacher_first = self.it * teacher_batches if cfg.teacher_full_stage else self.it
         for _ in range(cfg.epochs):
             perm = torch.randperm(self.N, device=self.dev)
             self.obs.epoch(b.r, perm, mb)
@@ -1362,6 +1524,23 @@ class Trainer:
                                           b.b_masks, b.b_parts, b.b_logp, adv, target, pw, vmask, b.b_mood,
                                           b.b_ram if ram else None, b.b_done if (ram or self.cur) else None,
                                           cur_target, emask, oy, ok, bw)
+                if self.route_teacher is not None and n % teacher_interval == 0:
+                    teacher_index = teacher_first + teacher_n
+                    demo_loss = self.route_teacher.loss(m, self.dev, self.autocast, teacher_index)
+                    loss = loss + cfg.teacher_weight * demo_loss
+                    teacher_acc = demo_loss.detach() if teacher_acc is None else teacher_acc + demo_loss.detach()
+                    if self.route_anchor is not None:
+                        w = self.route_anchor.window_index(teacher_index)
+                        if w not in self.route_anchor_cache:
+                            with torch.no_grad():
+                                self.route_anchor_cache[w] = self.route_anchor.log_distributions(
+                                    self.route_reference, self.dev, self.autocast, w)
+                        current = self.route_anchor.log_distributions(m, self.dev, self.autocast, w)
+                        anchor = sum((p.exp() * (p - q)).sum(-1).mean()
+                                     for p, q in zip(self.route_anchor_cache[w], current))
+                        loss = loss + anchor
+                        anchor_acc = anchor.detach() if anchor_acc is None else anchor_acc + anchor.detach()
+                    teacher_n += 1
                 self.opt.zero_grad(set_to_none=True)
                 if self.cur is not None:
                     self.cur.opt.zero_grad(set_to_none=True)
@@ -1397,6 +1576,19 @@ class Trainer:
             y, pred = ret.reshape(-1), b.b_val[:T].reshape(-1)
             out['explained_var'] = float(1 - (y - pred).var() / (y.var() + 1e-8))
         out['reward_mean'] = float(b.b_rew.mean())
+        if cfg.task_outcome_scale:
+            out['exploration_reward_mean'] = out['reward_mean']
+            out['reward_mean'] = float(rew.mean())
+            out['task_events'] = dict(positive=int((task_events > 0).sum()), negative=int((task_events < 0).sum()))
+        if teacher_n:
+            out['route_teacher_loss'] = float(teacher_acc / teacher_n)
+            out['route_teacher_batches'] = teacher_n
+            teacher = self.route_teacher
+            out['route_teacher_levels'] = sorted({
+                teacher.targets[teacher.window_index(teacher_first + i)]['level'] for i in range(teacher_n)
+            })
+            if anchor_acc is not None:
+                out['route_anchor_kl'] = float(anchor_acc / teacher_n)
         if self.grid is not None:
             out['grid'] = self.grid_stats
         if self.cov_stats is not None:
@@ -1441,6 +1633,58 @@ class Trainer:
             out['judge_loss'] = self.div.train_judge(b.b_feat, b.b_mood)
             self.div.update_gate(b.b_done, b.b_mood, b.b_info[..., 0])
             out['div'] = self.div_summary(dstats)
+        if self.styles is not None:
+            end = b.b_info[..., 2]
+            advances, failures = kage_outcome(b.b_done, end, b.b_lev)
+            stalls = b.b_done & (end == 4)
+            summary, frontiers = [], []
+            for i in range(len(self.style_names)):
+                selected = b.b_mood == i
+                by_origin = ()
+                if self.kage_places:
+                    start = torch.where(b.b_done, b.b_slvl, b.b_route_source)
+                    cold = start == -1
+                    entrance = (start >= 0) & (start < cfg.level_cap)
+                    place = start >= cfg.level_cap
+                    by_origin = tuple(count for origin in (cold, entrance, place)
+                                      for count in ((selected & origin).sum(),
+                                                    (selected & origin & b.b_progressed).sum(),
+                                                    (selected & origin & advances).sum(),
+                                                    (selected & origin & b.b_done).sum(),
+                                                    (selected & origin & stalls).sum()))
+                    last_stage = torch.where(b.b_done, b.b_info[..., 4].long(), b.b_lnow)
+                    last_stage = torch.where(end == 2, 15, last_stage)
+                    frontier = selected & advances & (cold | entrance)
+                    frontiers.append(torch.where(frontier, last_stage, 0).amax())
+                summary.append(torch.stack((selected.sum(), (selected & advances).sum(),
+                                            (selected & b.b_done & (end == 2)).sum(),
+                                            (selected & failures).sum(),
+                                            (selected & b.b_progressed).sum(),
+                                            (selected & stalls).sum(), *by_origin)))
+            counts = torch.stack(summary)
+            if self.ddp:
+                dist.all_reduce(counts)
+            keys = ('decisions', 'clears', 'wins', 'failures', 'progress_decisions', 'stalls')
+            if self.kage_places:
+                keys += tuple(f'{origin}_{event}' for origin in ('power_on', 'entrance', 'place')
+                              for event in ('decisions', 'progress_decisions', 'clears', 'ends', 'stalls'))
+            out['play_styles'] = {name: dict(zip(keys, row)) for name, row in zip(self.style_names, counts.tolist())}
+            if self.kage_places:
+                deepest = torch.stack(frontiers)
+                if self.ddp:
+                    dist.all_reduce(deepest, op=dist.ReduceOp.MAX)
+                for name, depth in zip(self.style_names, deepest.tolist()):
+                    out['play_styles'][name]['full_start_clear_frontier'] = depth
+            if cfg.play_styles == 'kage-v2':
+                sums = b.style_clear_sums
+                if self.ddp:
+                    dist.all_reduce(sums)
+                for name, totals in zip(self.style_names, sums.tolist()):
+                    n_clear = out['play_styles'][name]['clears']
+                    if n_clear:
+                        out['play_styles'][name]['clear_mean'] = {
+                            key: total / n_clear for key, total in zip((*V2_FACTORS, 'style_score'), totals)
+                        }
         return out
 
     def div_summary(self, st):
@@ -1460,13 +1704,19 @@ class Trainer:
         """Taken only when no collected rollout is waiting to be learned (see train)."""
         # the current env outputs: step T of the rollout collected last (handed to step 0 only when the next starts)
         b, t = (self.last, self.T) if self.last is not None else (self.bufs[self.nb], 0)
+
+        def snapshot(tensor):
+            # .cpu() alone keeps the full storage for a view already on CPU.
+            return tensor.to(device='cpu', copy=True)
+
         return dict(cfg=dataclasses.asdict(self.cfg), it=self.it, decisions=self.decisions, model=self.model.state_dict(),
                     opt=self.opt.state_dict(), scaler=self.scaler.state_dict(), ret_mean=self.ret_mean,
                     ret_sq=self.ret_sq, ret_seen=self.ret_seen, h=self.h, env=self.env.state_dict(),
-                    obs=self.obs.slot(b.r, t).cpu(), emph=b.b_emph[t].cpu(), masks=b.b_masks[t].cpu(),
-                    tl=b.b_tl[t].cpu(), prev=b.b_prev[t].cpu(), start=b.b_start[t].cpu(),
-                    cells=b.b_cell[t].cpu(), grid=None if self.grid is None else self.grid.state_dict(),
-                    ram=None if b.b_ram is None else b.b_ram[t].cpu(),
+                    obs=snapshot(self.obs.slot(b.r, t)), emph=snapshot(b.b_emph[t]), masks=snapshot(b.b_masks[t]),
+                    tl=snapshot(b.b_tl[t]), prev=snapshot(b.b_prev[t]), start=snapshot(b.b_start[t]),
+                    cells=snapshot(b.b_cell[t]), grid=None if self.grid is None else self.grid.state_dict(),
+                    novelty_place=None if b.b_novelty_place is None else snapshot(b.b_novelty_place[t]),
+                    ram=None if b.b_ram is None else snapshot(b.b_ram[t]),
                     coverage=None if self.cov is None else dict(self.cov.state_dict(), seen=self.cov.seen.cpu(),
                                                                 found=self.cov.found.cpu(),
                                                                 **(dict(bseen=self.cov.bseen.cpu(), bfound=self.cov.bfound.cpu())
@@ -1478,6 +1728,10 @@ class Trainer:
                     rng_cpu=torch.get_rng_state(), rng_roll=self.gen_roll.get_state(), rng_cuda=torch.cuda.get_rng_state(self.dev) if self.cuda else None,
                     elapsed=time.time() - self.t_start + self.elapsed0,
                     div=None if self.div is None else self.div.state_dict(),
+                    style_visited=None if self.styles is None else snapshot(self.styles.visited),
+                    style_state=None if self.styles is None else {
+                        k: snapshot(v) for k, v in self.styles.state_dict().items() if k != 'visited'
+                    },
                     mood_kicked=getattr(self, 'mood_kicked', False),
                     rnd=None if self.rnd is None else self.rnd.state_dict(),
                     cur=None if self.cur is None else self.cur.state_dict(),
@@ -1488,6 +1742,8 @@ class Trainer:
                     stuck=None if self.stuck is None else self.stuck.state_dict(),
                     level_plan2=None if self.level_plan is None else self.level_plan.state_dict(),
                     places=None if self.places is None else self.places.state_dict(),
+                    route_reference=None if self.route_reference is None else self.route_reference.state_dict(),
+                    route_start=snapshot(self.env.cur_start) if self.cfg.route_time_balance or self.kage_places else None,
                     routes=None if self.routes is None else self.routes.state_dict())
 
     def save(self, tag='latest'):
@@ -1514,6 +1770,10 @@ class Trainer:
         if not path.exists():
             return False
         s = torch.load(path, map_location=self.dev, weights_only=False)
+        if s['cfg'].get('play_styles', '') != self.cfg.play_styles:
+            raise ValueError('play styles changed on resume. Use a new run with --init-from to transfer policy weights.')
+        if self.styles is not None:
+            self.styles.load_state_dict(dict(visited=s['style_visited'], **(s.get('style_state') or {})))
         if self.grid is not None and s['cfg'].get('grid_cell_size',32) != self.cfg.grid_cell_size:
             raise ValueError('grid size changed: use prepare_grid_run.py --regrid to reset visits and entrance attempts')
         self.load_model_opt(s)
@@ -1523,11 +1783,22 @@ class Trainer:
             self.level_plan.load_state_dict(s['level_plan2'])
         self.h = s['h']
         self.env.load_state_dict(s['env'])
+        if self.cfg.route_time_balance or self.kage_places:
+            current = s.get('route_start')
+            if current is None:
+                self.env.cur_start.fill_(-2)      # legacy checkpoints identify in-flight starts once they end
+            else:
+                self.env.cur_start.copy_(current)
         b = self.bufs[self.nb]
         self.env.bind_obs(self.obs.slot(b.r, 0), b.b_emph[0])
         self.obs.slot(b.r, 0).copy_(s['obs']); b.b_emph[0].copy_(s['emph']); b.b_masks[0].copy_(s['masks'])
         b.b_tl[0].copy_(s['tl']); b.b_prev[0].copy_(s['prev']); b.b_start[0].copy_(s['start'])
         b.b_cell[0].copy_(s.get('cells', self.env.cells))
+        if b.b_novelty_place is not None:
+            if s.get('novelty_place') is None:
+                self.record_novelty_place(b, 0, slice(None))
+            else:
+                b.b_novelty_place[0].copy_(s['novelty_place'])
         if b.b_ram is not None and s.get('ram') is not None:
             b.b_ram[0].copy_(s['ram'])
         if self.cov is not None and s.get('coverage') is not None:
@@ -1578,6 +1849,7 @@ class Trainer:
         if self.stuck is not None and s.get('stuck') is not None:
             self.stuck.load_state_dict(s['stuck'])
         self.routes_saved = s.get('routes')
+        self.route_reference_saved = s.get('route_reference')
         self.it, self.decisions, self.elapsed0 = s['it'], s['decisions'], s.get('elapsed', 0.0)
         if self.rank == 0:
             print(f'[rl] resumed from {path} at iteration {self.it}, {self.decisions} decisions', flush=True)
@@ -1590,7 +1862,7 @@ class Trainer:
         self.load_model_opt(s)
         self.scaler.load_state_dict(s['scaler'])
         self.ret_mean, self.ret_sq, self.ret_seen = (s[k].to(self.dev) for k in ('ret_mean', 'ret_sq', 'ret_seen'))
-        if self.div is not None and s.get('div') is not None:
+        if self.div is not None and self.styles is None and s.get('div') is not None:
             self.div.judge.load_state_dict(s['div']['judge'])
             self.div.opt.load_state_dict(s['div']['opt'])
         self.it, self.decisions = s['it'], s['decisions']
@@ -1819,15 +2091,58 @@ class Trainer:
         resumed = self.load()
         if not resumed and cfg.init_from:
             self.init_from()
-        if not resumed and cfg.entrances:
-            slotlib.load_entrances(self.env, 0, cfg.entrances)
+        if not resumed and cfg.style_weights:
+            source = torch.load(cfg.style_weights, map_location='cpu', weights_only=True)
+            if source['cfg'].get('moods') or source['cfg'].get('ram_io'):
+                raise ValueError('--style-weights expects a pixel policy with no mood inputs')
+            weights = source['model']
+            weights['inp.weight'] = F.pad(weights['inp.weight'], (0, cfg.moods))
+            self.model.load_state_dict(weights)
+            print(f'[rl] initialized style policy weights from {cfg.style_weights}', flush=True)
+        if cfg.entrances:
+            slotlib.load_entrances(self.env, 0, cfg.entrances, missing_only=resumed)
+        if self.kage_places and not resumed and 0 not in self.env.saved_levels()['kage']:
+            slotlib.save_boot_entrance(self.env, 0)
+        if cfg.place_seeds:
+            count = self.places.seed_kage(self.env, cfg.place_seeds)
+            print(f'[rl] loaded {count} new verified search places', flush=True)
+        if cfg.teacher_route:
+            if len(self.env.games) != 1 or cfg.moods:
+                raise ValueError('--teacher-route needs a single game and a policy without moods')
+            from route_teacher import RouteTeacher
+            self.route_teacher = RouteTeacher(self.env.games[0], cfg.teacher_route, self.T,
+                                              full_stage=bool(cfg.teacher_full_stage), ram=bool(cfg.ram_io))
+            if self.rank == 0:
+                if cfg.teacher_full_stage:
+                    targets = self.route_teacher.targets
+                    decisions = sum(row['last_step'] - row['first_step'] + 1 for row in targets)
+                    print(f'[rl] {len(targets)} verified teacher windows supervising {decisions} decisions '
+                          f'across {len({target["level"] for target in targets})} stages', flush=True)
+                else:
+                    print(f'[rl] verified teacher windows: {self.route_teacher.targets}', flush=True)
+        if cfg.teacher_anchor:
+            if not cfg.teacher_route:
+                raise ValueError('--teacher-anchor requires --teacher-route')
+            anchor_path = Path(cfg.teacher_anchor)
+            self.route_anchor = RouteTeacher(self.env.games[0], anchor_path, self.T, full_stage=True, ram=bool(cfg.ram_io))
+            self.route_reference = deepcopy(self.model).requires_grad_(False).eval()
+            weights = getattr(self, 'route_reference_saved', None)
+            if weights is None:
+                weights = torch.load(anchor_path / 'reference.pt', map_location='cpu', weights_only=True)
+            self.route_reference.load_state_dict(weights)
         if cfg.routes:
             self.routes = Routes.from_dir(self.env, 0, cfg.routes, cfg.route_slots)
+            if self.routes.exact_restore:
+                self.env.set_restore_exact()
             if (resumed or cfg.init_from) and getattr(self, 'routes_saved', None) is not None:
                 self.routes.load_state_dict(self.routes_saved)
             if self.rank == 0:
                 print(f'[rl] routes: {int((self.routes.K > 0).sum())} levels, {int(self.routes.K.sum())} states', flush=True)
+                if self.routes.exact_restore:
+                    print('[rl] saved route states restored without neutral frames', flush=True)
         if not resumed:
+            if self.kage_places:
+                self.apply_level_plan(initial=True)
             self.start()
         signal.signal(signal.SIGTERM, Stop.handler)
         signal.signal(signal.SIGINT, Stop.handler)
@@ -1855,6 +2170,8 @@ class Trainer:
                 th.start()
             tl0 = time.time()
             stats = self.learn(pending)
+            if cfg.route_time_balance:
+                stats['route_training'] = pending.route_training
             self.sync()
             if self.cuda and not cfg.lag:
                 torch.cuda.empty_cache()
@@ -1868,11 +2185,14 @@ class Trainer:
             t2 = time.time()
             self.it += 1
             n = self.T * self.N * self.world
+            sps = n / (t2 - t0)
             e1 = self.energy_j()
             power = (e1 - energy0) / (t2 - t0) if e1 is not None and energy0 is not None else None
             energy0 = e1
-            row = dict(it=self.it, decisions=self.decisions, time=time.time(), sps=n / (t2 - t0),
-                       power_w=power, mfu=n / (t2 - t0) * flops_per_dec / 209.5e12,
+            row = dict(it=self.it, decisions=self.decisions, time=time.time(), sps=sps,
+                       decisions_per_gpu_hour=sps * 3600 / self.world if self.cuda else None,
+                       power_w=power, mfu=sps * flops_per_dec / 209.5e12,
+                       mfu_reference='RTX 5090 (209.5 dense BF16 TFLOPS)',
                        joules_per_1k_dec=None if power is None else power * (t2 - t0) / n * 1000,
                        rollout_s=self.rollout_s, learn_s=learn_s, overlap=overlap,
                        mem_gb=torch.cuda.max_memory_allocated(self.dev) / 1e9 if self.cuda else 0.0, **stats,
@@ -1896,11 +2216,18 @@ class Trainer:
                 if self.rank == 0:
                     print(f"[rl] it {self.it} dec {self.decisions/1e6:.2f}M sps {row['sps']:.0f} "
                           f"(rollout {self.rollout_s:.1f}s learn {learn_s:.1f}s{' overlapped' if overlap else ''}) "
+                          f"reward_mean {stats['reward_mean']:.3e} gnorm {stats['gnorm']:.3f} "
                           f"pg {stats['pg']:.3f} v {stats['v']:.3f} ent {stats['ent']:.2f} kl {stats['kl']:.4f} (learned moves {stats['kl_used']:.4f}) "
                           + (f"imitation loss {stats['bc_loss']:.4f} (teacher's buttons: log-prob {stats['bc_logp']:.2f}) "
                              if 'bc_loss' in stats else '') +
+                          (f"route imitation {stats['route_teacher_loss']:.4f} levels {stats['route_teacher_levels']} "
+                           if 'route_teacher_loss' in stats else '') +
+                          (f"route anchor KL {stats['route_anchor_kl']:.4f} " if 'route_anchor_kl' in stats else '') +
+                          (f"saved decisions {stats['route_training']['saved']}/{n} "
+                           f"(restart {stats['route_training']['restart_probability']:.3f}) "
+                           if 'route_training' in stats else '') +
                           f"kl0 {stats['kl_first']:.1e} ev {stats['explained_var']:.2f} "
-                          f"mfu {row['mfu']*100:.1f}% power {row['power_w'] or 0:.0f}W"
+                          f"MFU (RTX 5090 reference) {row['mfu']*100:.1f}% power {row['power_w'] or 0:.0f}W"
                           + (''.join(f" | {g} judge {d['acc']:.2f} gate {d['gate_open']:.2f}" for g, d in stats['div'].items())
                              if 'div' in stats else '')
                           + (''.join(f" | {g} curiosity {d['bonus']:.2e}" for g, d in stats['curiosity'].items())
@@ -1923,8 +2250,9 @@ class Trainer:
                               f"{l}:{d['pointer']}/{d['states']} {d['entrance']*100:.0f}%"
                               for l, d in row['routes'].items()) if 'routes' in row else '')
                           + (f" | coverage episodes {c['episodes']} mean {c['ep_mean'] or 0:.0f} max {c['ep_max'] or 0} "
-                             f"ever {c['ever']} (of the game's map {c.get('map_found', 0)}/{c.get('map_total', 0)} "
-                             f"= {c.get('map_frac', 0)*100:.1f}%, off it {c.get('off_map', 0)}, levels {c['ever_levels']})"
+                             f"ever {c['ever']}, levels {c['ever_levels']}"
+                             + (f" (of the game's map {c['map_found']}/{c['map_total']} = {c['map_frac']*100:.1f}%, "
+                                f"off it {c['off_map']})" if 'map_total' in c else '')
                              if (c := stats.get('coverage')) else '')
                           + (f" | ram loss {stats['ram_loss']:.4f} changed bytes exact {stats['ram_byte_exact']*100:.1f}% "
                              f"all bytes exact {stats['ram_all_exact']*100:.1f}%" if 'ram_loss' in stats else '')
@@ -1944,7 +2272,8 @@ class Trainer:
                           + (f" | what-will-happen head: loss {o['loss']:.3f}, explorers' chosen tries promise {o['promise']*100:.1f}%, "
                              f"real chance in 16 decisions: " + ' '.join(f"{k} {v*100:.1f}%" for k, v in o['rate16'].items())
                              if (o := stats.get('outcome')) else '')
-                          + (f" | held random moves {xs['forced']*100:.1f}% of decisions, {xs['starts']} started"
+                          + (f" | held {'policy' if cfg.explore_policy else 'random'} moves "
+                             f"{xs['forced']*100:.1f}% of decisions, {xs['starts']} started"
                              + (f" ({xs['untried']} explorer tries of a little-tried move; explorers held "
                                 f"{xs['forced_ex']*100:.0f}%)" if self.x_tried is not None else '')
                              + f", {xs['hits']} paid off (advantage {xs['hit_adv']:.1f})" if (xs := stats.get('explore')) else '')

@@ -24,6 +24,161 @@
  },
  "games": [
   {
+   "game": "adventureisland",
+   "title": "Hudson's Adventure Island",
+   "genre": "platformer",
+   "rom": {
+    "file": "Hudson's Adventure Island (U).nes",
+    "sha256": "b5cb5eb40e5926403be364bd151ef98fa433a5aa82b24470e483f2fd90f48956"
+   },
+   "start": "fresh standard 1-player game, first controllable frame (boot)",
+   "controller": {
+    "after_boot": [
+     "A",
+     "B",
+     "DOWN",
+     "LEFT",
+     "RIGHT",
+     "UP"
+    ],
+    "start": "blocked after boot",
+    "select": "blocked after boot"
+   },
+   "levels": {
+    "meaning": "area-round 1-1 .. 8-4 in order (area*4 + round)",
+    "count": 32
+   },
+   "rewards": {
+    "progress": {
+     "value": 1.0,
+     "per": "8192 units = one level",
+     "units": "pixels scrolled right in the round, in 128 px steps ($3B * 128)",
+     "rule": "new high-water progress in the current level only"
+    },
+    "next_level": {
+     "value": 1.0,
+     "rule": "reaching the next level in order; a skip ends the episode with no bonus"
+    },
+    "death": {
+     "value": -0.1,
+     "when": "Master Higgins loses a life (enemy, fire, pit or vitality running out): rising edge of $44"
+    },
+    "damage": null,
+    "score": {
+     "value": 0.02,
+     "per": "1000 points",
+     "score": "game score from the HUD digits (fruit, enemies, eggs)",
+     "cap_per_step": 0.1,
+     "cap_per_level": 0.2
+    },
+    "win": {
+     "value": 5.0,
+     "when": "not decoded",
+     "status": "none"
+    },
+    "waiting": {
+     "value": -1.8,
+     "per": "120 s in play without moving forward"
+    },
+    "rollback": {
+     "value": -0.02,
+     "drop_fraction": 0.25,
+     "rule": "one abrupt progress drop in valid same-level play, excluding death/transition/win"
+    }
+   },
+   "episode_ends": {
+    "game_over": "death with one life left (GAME OVER screen)",
+    "won": null,
+    "skip": "a level is skipped (no bonus)",
+    "stall": "120 s of game time without new progress, a new level or a death (penalty -0.1, same as a death)"
+   },
+   "no_reward_when": "not in play (title, menus, demo, pause, transitions)",
+   "limits": [
+    "boss term: only the 1-4 boss (8 hits) and its area change were verified; hits for later bosses (8+2*area) come from a guide; 8-4 boss and the ending (win) unverified",
+    "PROGRESS_UNIT: G sign at 8192-8576 px in 22 normal rounds (levels.json); boss rounds x-4 have no sign",
+    "the ROUND BONUS count after the goal is in_play (its score is paid, within the shared cap)",
+    "progress restarts from the checkpoint after a death; the high-water mark means no double pay",
+    "vitality bar not used as health on purpose (drains by itself); pause is not detected"
+   ]
+  },
+  {
+   "game": "bomberman",
+   "title": "Bomberman",
+   "genre": "maze",
+   "rom": {
+    "file": "Bomberman (U).nes",
+    "sha256": "4e57f08754a2ff7ec788245629fb70f99d4e003f66f86742566bca99c810a244"
+   },
+   "start": "fresh standard 1-player game, first controllable frame (boot)",
+   "controller": {
+    "after_boot": [
+     "A",
+     "B",
+     "DOWN",
+     "LEFT",
+     "RIGHT",
+     "UP"
+    ],
+    "start": "blocked after boot",
+    "select": "blocked after boot"
+   },
+   "levels": {
+    "meaning": "stage number - 1 ($0058), 50 stages",
+    "count": 50
+   },
+   "rewards": {
+    "progress": {
+     "value": 1.0,
+     "per": "100 units = one level",
+     "units": "per stage: 60 enemies killed share, 5 soft blocks destroyed share, 15 exit door uncovered, 20 closeness to the door once all enemies are dead",
+     "rule": "new high-water progress in the current level only"
+    },
+    "next_level": {
+     "value": 1.0,
+     "rule": "reaching the next level in order; a skip ends the episode with no bonus"
+    },
+    "death": {
+     "value": -0.1,
+     "when": "player killed (enemy, flame of own bomb, or time-out enemies)"
+    },
+    "damage": null,
+    "score": {
+     "value": 0.02,
+     "per": "1000 points",
+     "score": "game score (enemies, power-ups), units of 100",
+     "cap_per_step": 0.1,
+     "cap_per_level": 0.2
+    },
+    "win": {
+     "value": 5.0,
+     "when": "clearing stage 50: $0058 becomes 51 and the ending is shown",
+     "status": "verified"
+    },
+    "waiting": {
+     "value": -1.8,
+     "per": "120 s in play without moving forward"
+    },
+    "rollback": {
+     "value": -0.02,
+     "drop_fraction": 0.25,
+     "rule": "one abrupt progress drop in valid same-level play, excluding death/transition/win"
+    }
+   },
+   "episode_ends": {
+    "game_over": "death with no lives left",
+    "won": "clearing stage 50: $0058 becomes 51 and the ending is shown",
+    "skip": "a level is skipped (no bonus)",
+    "stall": "120 s of game time without new progress, a new level or a death (penalty -0.1, same as a death)"
+   },
+   "no_reward_when": "not in play (title, menus, demo, pause, transitions)",
+   "limits": [
+    "bonus stages pay no progress; the stage counter already shows the next stage there, so the level reward for stages 5, 10, ... is paid when the bonus stage starts",
+    "win verified only by a poke-assisted stage-50 clear (enemies zeroed, door placed next to the player)",
+    "game over is inferred from a death with 0 lives left, not read from a game-state byte",
+    "a kill is credited when the enemy death animation ends (about 3 s after the blast)"
+   ]
+  },
+  {
    "game": "castlevania",
    "title": "Castlevania",
    "genre": "platformer",
@@ -99,6 +254,79 @@
    "no_reward_when": "not in play (title, menus, demo, pause, transitions)",
    "limits": [
     "boss bar verified on the stage-3 Phantom Bat only"
+   ]
+  },
+  {
+   "game": "chipndale",
+   "title": "Chip 'n Dale Rescue Rangers",
+   "genre": "platformer",
+   "rom": {
+    "file": "Chip 'n Dale Rescue Rangers (U) [!].nes",
+    "sha256": "b44ad2bd58d681e13eaa3b1bb6aa411be7cdf6bd79ab774492264c1a3c3e25a3"
+   },
+   "start": "fresh standard 1-player game, first controllable frame (boot)",
+   "controller": {
+    "after_boot": [
+     "A",
+     "B",
+     "DOWN",
+     "LEFT",
+     "RIGHT",
+     "START",
+     "UP"
+    ],
+    "start": "ends the cutscene after each zone clear (A, B and waiting do not); in play it pauses, which earns nothing and ends the episode at the stall limit with the death penalty",
+    "select": "blocked after boot"
+   },
+   "levels": {
+    "meaning": "zone clears counted from the boss kill ($00EE 0 -> 5 then mode 1); standard route Zone 0 -> map: START (cutscene) then DOWN, A -> Zone A (LEFT, A gives Zone B; both count as level 1)",
+    "count": 11
+   },
+   "rewards": {
+    "progress": {
+     "value": 1.0,
+     "per": "8129.98 units = one level",
+     "units": "Zone 0: route polyline through areas 0, 1, 2 to the boss room; other zones: 1024 px per new area + world x (generic fallback); 80% base + 20% boss hits $00EE/5 (high-water)",
+     "rule": "new high-water progress in the current level only"
+    },
+    "next_level": {
+     "value": 1.0,
+     "rule": "reaching the next level in order; a skip ends the episode with no bonus"
+    },
+    "death": {
+     "value": -0.1,
+     "when": "a life is lost (all hearts gone or pit); the zone restarts from its beginning"
+    },
+    "damage": null,
+    "score": null,
+    "win": {
+     "value": 5.0,
+     "when": "not found",
+     "status": "none"
+    },
+    "waiting": {
+     "value": -1.8,
+     "per": "120 s in play without moving forward"
+    },
+    "rollback": {
+     "value": -0.02,
+     "drop_fraction": 0.25,
+     "rule": "one abrupt progress drop in valid same-level play, excluding death/transition/win"
+    }
+   },
+   "episode_ends": {
+    "game_over": "third death: GAME OVER / CONTINUE screen",
+    "won": null,
+    "skip": "a level is skipped (no bonus)",
+    "stall": "120 s of game time without new progress, a new level or a death (penalty -0.1, same as a death)"
+   },
+   "no_reward_when": "not in play (title, menus, demo, pause, transitions)",
+   "limits": [
+    "zone id not found: level counts clears inside the episode; the ending is not detected",
+    "after a clear the cutscene needs START (not in ACTIONS: the policy cannot leave it), then DOWN, A on the map; in_play is False there",
+    "hearts byte not found: no health penalty, only the life loss counts",
+    "gameplay mode values seen only for Zones 0/A/B (7/3/8); any $002E other than 0/1 counts as play",
+    "route polyline for Zone 0 only; Zones A..J use the generic area/x fallback (wrong for zones that go left or up, e.g. house interiors); their boss rooms are not known (only $00EE is used)"
    ]
   },
   {
@@ -276,7 +504,7 @@
     "progress": {
      "value": 1.0,
      "per": "976 units = one level",
-     "units": "auto-scroll columns (horizontal and vertical sections) + 300 x boss damage while the scroll is halted",
+     "units": "auto-scroll ticks per stage (scaled to 676) + 300 x end-boss damage + 20 x damage at mid-stage halts",
      "rule": "new high-water progress in the current level only"
     },
     "next_level": {
@@ -301,8 +529,8 @@
     },
     "win": {
      "value": 5.0,
-     "when": "none (ending not reached)",
-     "status": "none"
+     "when": "ending sequence (routine 12) after the stage-5 boss is destroyed",
+     "status": "verified"
     },
     "waiting": {
      "value": -1.8,
@@ -316,7 +544,7 @@
    },
    "episode_ends": {
     "game_over": "the first death (single life: GAME OVER)",
-    "won": null,
+    "won": "ending sequence (routine 12) after the stage-5 boss is destroyed",
     "skip": "a level is skipped (no bonus)",
     "stall": "120 s of game time without new progress, a new level or a death (penalty -0.1, same as a death)"
    },
@@ -324,7 +552,7 @@
    "limits": [
     "progress pays for surviving, not for moving (auto-scroll)",
     "hits are free while life > 4",
-    "bosses after stage 2 unverified"
+    "stage-3 end boss kill not observed (HP poke to 1 left it alive; reward reached 0.98 of its term)"
    ]
   },
   {
@@ -450,7 +678,7 @@
     "score": null,
     "win": {
      "value": 5.0,
-     "when": "the game's ending (one-frame ending signature)",
+     "when": "the game's ending (transition or initial ending phase)",
      "status": "provisional"
     },
     "waiting": {
@@ -465,7 +693,7 @@
    },
    "episode_ends": {
     "game_over": "the first death (no lives: GAME OVER / CONTINUE)",
-    "won": "the game's ending (one-frame ending signature)",
+    "won": "the game's ending (transition or initial ending phase)",
     "skip": "a level is skipped (no bonus)",
     "stall": "120 s of game time without new progress, a new level or a death (penalty -0.1, same as a death)"
    },
@@ -703,6 +931,235 @@
    ]
   },
   {
+   "game": "snowbros",
+   "title": "Snow Bros.",
+   "genre": "single-screen action platformer",
+   "rom": {
+    "file": "Snow Bros (U).nes",
+    "sha256": "5c7ab65f5ed5a00f2c6193e060423f05b5b88c1e937f5514686627a5e9529c58"
+   },
+   "start": "fresh standard 1-player game, first controllable frame (boot)",
+   "controller": {
+    "after_boot": [
+     "A",
+     "B",
+     "DOWN",
+     "LEFT",
+     "RIGHT",
+     "UP"
+    ],
+    "start": "blocked after boot",
+    "select": "blocked after boot"
+   },
+   "levels": {
+    "meaning": "floor 1-50 in order ($0073, bosses on floors 10, 20, 30, 40, 50)",
+    "count": 50
+   },
+   "rewards": {
+    "progress": {
+     "value": 1.0,
+     "per": "100 units = one level",
+     "units": "per floor: 85 x enemies killed share + 15 x snow-cover progress (or boss HP damage on boss floors)",
+     "rule": "new high-water progress in the current level only"
+    },
+    "next_level": {
+     "value": 1.0,
+     "rule": "reaching the next level in order; a skip ends the episode with no bonus"
+    },
+    "death": {
+     "value": -0.1,
+     "when": "Nick hit by enemy/projectile ($0450 == $FF or $050E in $12..$15)"
+    },
+    "damage": null,
+    "score": {
+     "value": 0.02,
+     "per": "1000 points",
+     "score": "game score ($0733-$073A, 8 decimal digits LSB-first)",
+     "cap_per_step": 0.1,
+     "cap_per_level": 0.2
+    },
+    "win": {
+     "value": 5.0,
+     "when": "clearing Floor 50 ($006F bit 6 set / $0073 >= 50)",
+     "status": "provisional"
+    },
+    "waiting": {
+     "value": -1.8,
+     "per": "120 s in play without moving forward"
+    },
+    "rollback": {
+     "value": -0.02,
+     "drop_fraction": 0.25,
+     "rule": "one abrupt progress drop in valid same-level play, excluding death/transition/win"
+    }
+   },
+   "episode_ends": {
+    "game_over": "all lives lost ($0076 bit 7 set or $006F bit 3 set)",
+    "won": "clearing Floor 50 ($006F bit 6 set / $0073 >= 50)",
+    "skip": "a level is skipped (no bonus)",
+    "stall": "120 s of game time without new progress, a new level or a death (penalty -0.1, same as a death)"
+   },
+   "no_reward_when": "not in play (title, menus, demo, pause, transitions)",
+   "limits": [
+    "win signature ($006F & $40, $0073 >= 50) verified from 6502 PRG bank 4 (+$0456); Floor 1->2 clear verified live on NeSLE",
+    "boss HP ($037E+s) verified from PRG bank 5; boss floors fall back cleanly to $0085 enemy count if boss HP is 0",
+    "START pauses ($0051 = 1) and is blocked after boot"
+   ]
+  },
+  {
+   "game": "superc",
+   "title": "Super C",
+   "genre": "run-and-gun shooter",
+   "rom": {
+    "file": "Super C (U).nes",
+    "sha256": "1ee5128a4e61a190ec53e7794cab262fa817f53bc1381e3220a0fe2e9bd163ef"
+   },
+   "start": "fresh standard 1-player game, first controllable frame (boot)",
+   "controller": {
+    "after_boot": [
+     "A",
+     "B",
+     "DOWN",
+     "LEFT",
+     "RIGHT",
+     "UP"
+    ],
+    "start": "blocked after boot",
+    "select": "blocked after boot"
+   },
+   "levels": {
+    "meaning": "area 1-8 in order",
+    "count": 8
+   },
+   "rewards": {
+    "progress": {
+     "value": 1.0,
+     "per": "5000 units = one level",
+     "units": "scroll pixels: horizontal (32 px steps) plus height climbed above the lowest and depth descended below the highest scroll seen in the area (top-down, climbing and descending areas); Area 1 adds 1500 x helicopter gun-pod damage",
+     "rule": "new high-water progress in the current level only"
+    },
+    "next_level": {
+     "value": 1.0,
+     "rule": "reaching the next level in order; a skip ends the episode with no bonus"
+    },
+    "death": {
+     "value": -0.1,
+     "when": "a life lost"
+    },
+    "damage": null,
+    "score": {
+     "value": 0.02,
+     "per": "100 points",
+     "score": "game score",
+     "cap_per_step": 0.1,
+     "cap_per_level": 0.2
+    },
+    "win": {
+     "value": 5.0,
+     "when": "none (the ending was not reached)",
+     "status": "none"
+    },
+    "waiting": {
+     "value": -1.8,
+     "per": "120 s in play without moving forward"
+    },
+    "rollback": {
+     "value": -0.02,
+     "drop_fraction": 0.25,
+     "rule": "one abrupt progress drop in valid same-level play, excluding death/transition/win"
+    }
+   },
+   "episode_ends": {
+    "game_over": "all lives lost (GAME OVER)",
+    "won": null,
+    "skip": "a level is skipped (no bonus)",
+    "stall": "120 s of game time without new progress, a new level or a death (penalty -0.1, same as a death)"
+   },
+   "no_reward_when": "not in play (title, menus, demo, pause, transitions)",
+   "limits": [
+    "Area 1 was only cleared with poked lives and enemy HP; later area ends were not reached",
+    "Area 4 stops at a locked room (x-screen 4, $61 = 1) that random play does not clear; Area 5 climb stalls at 923",
+    "boss damage term only for the Area 1 helicopter gun pods: the reward is flat during other bosses",
+    "no win detector; PROGRESS_UNIT 5000 is sized on Area 1, other areas differ",
+    "pause flag not located (Start is not passed on to the game)"
+   ]
+  },
+  {
+   "game": "supertank",
+   "title": "Super Tank (Battle City)",
+   "genre": "single-screen shooter",
+   "rom": {
+    "file": "Super Tank (Battle City Pirate) (J) [p1].nes",
+    "sha256": "b686312e17da727ea4f927d4c2784e727b0115ded8ea632eb08f69964d91194b"
+   },
+   "start": "fresh standard 1-player game, first controllable frame (boot)",
+   "controller": {
+    "after_boot": [
+     "A",
+     "B",
+     "DOWN",
+     "LEFT",
+     "RIGHT",
+     "UP"
+    ],
+    "start": "blocked after boot",
+    "select": "blocked after boot"
+   },
+   "levels": {
+    "meaning": "stage number (1-35 in order)",
+    "count": 35
+   },
+   "rewards": {
+    "progress": {
+     "value": 1.0,
+     "per": "20 units = one level",
+     "units": "enemy tanks destroyed in the current stage (20 per stage)",
+     "rule": "new high-water progress in the current level only"
+    },
+    "next_level": {
+     "value": 1.0,
+     "rule": "reaching the next level in order; a skip ends the episode with no bonus"
+    },
+    "death": {
+     "value": -0.1,
+     "when": "player tank destroyed; a destroyed eagle base is also charged as one death"
+    },
+    "damage": null,
+    "score": {
+     "value": 0.02,
+     "per": "1000 points",
+     "score": "game score (enemy tanks 100-400, bonus items 500)",
+     "cap_per_step": 0.1,
+     "cap_per_level": 0.2
+    },
+    "win": {
+     "value": 5.0,
+     "when": "stage 35 cleared (stage 36 loaded; the game itself has no ending and plays on)",
+     "status": "provisional"
+    },
+    "waiting": {
+     "value": -0.45,
+     "per": "120 s in play without moving forward"
+    },
+    "rollback": {
+     "value": -0.02,
+     "drop_fraction": 0.25,
+     "rule": "one abrupt progress drop in valid same-level play, excluding death/transition/win"
+    }
+   },
+   "episode_ends": {
+    "game_over": "all lives lost, or the eagle base destroyed (by an enemy or by the player)",
+    "won": "stage 35 cleared (stage 36 loaded; the game itself has no ending and plays on)",
+    "skip": "a level is skipped (no bonus)",
+    "stall": "120 s of game time without new progress, a new level or a death (penalty -0.1, same as a death)"
+   },
+   "no_reward_when": "not in play (title, menus, demo, pause, transitions)",
+   "limits": [
+    "the base-destroyed ending costs exactly one death (-1), the same as losing one tank",
+    "win checked only with a RAM poke to stage 35"
+   ]
+  },
+  {
    "game": "tecmobowl",
    "title": "Tecmo Bowl",
    "genre": "American football",
@@ -848,6 +1305,83 @@
    "no_reward_when": "not in play (title, menus, demo, pause, transitions)",
    "limits": [
     "lines of a multi-line clear past a level boundary earn no progress"
+   ]
+  },
+  {
+   "game": "tinytoon",
+   "title": "Tiny Toon Adventures",
+   "genre": "platformer",
+   "rom": {
+    "file": "Tiny Toon Adventures (U).nes",
+    "sha256": "688fe19096d8060decf9581165d52400a6d9b1cab79e7ef4cf9a66a794baf45f"
+   },
+   "start": "fresh standard 1-player game, first controllable frame (boot)",
+   "controller": {
+    "after_boot": [
+     "A",
+     "B",
+     "DOWN",
+     "LEFT",
+     "RIGHT",
+     "UP"
+    ],
+    "start": "blocked after boot",
+    "select": "blocked after boot"
+   },
+   "levels": {
+    "meaning": "global area index $0053 (0..23: 1-1 = 0, 1-2 = 1, Elmyra room = 2, ...; bosses at 4, 9, 14, 19, 23)",
+    "count": 24
+   },
+   "rewards": {
+    "progress": {
+     "value": 1.0,
+     "per": "3000 units = one level",
+     "units": "pixels moved right (camera x + player screen x) plus camera height (239 - camera y $00FC); reward pays the high-water only",
+     "rule": "new high-water progress in the current level only"
+    },
+    "next_level": {
+     "value": 1.0,
+     "rule": "reaching the next level in order; a skip ends the episode with no bonus"
+    },
+    "death": {
+     "value": -0.1,
+     "when": "Buster loses a life (lives counter drops, or the GAME OVER screen starts on the last life)"
+    },
+    "damage": null,
+    "score": {
+     "value": 0.02,
+     "per": "1000 points",
+     "score": "game score (HUD digits)",
+     "cap_per_step": 0.1,
+     "cap_per_level": 0.2
+    },
+    "win": {
+     "value": 5.0,
+     "when": "not detected",
+     "status": "none"
+    },
+    "waiting": {
+     "value": -1.8,
+     "per": "120 s in play without moving forward"
+    },
+    "rollback": {
+     "value": -0.02,
+     "drop_fraction": 0.25,
+     "rule": "one abrupt progress drop in valid same-level play, excluding death/transition/win"
+    }
+   },
+   "episode_ends": {
+    "game_over": "GAME OVER screen (mode 15) after the last life",
+    "won": null,
+    "skip": "a level is skipped (no bonus)",
+    "stall": "120 s of game time without new progress, a new level or a death (penalty -0.1, same as a death)"
+   },
+   "no_reward_when": "not in play (title, menus, demo, pause, transitions)",
+   "limits": [
+    "level = $0053 area index; natural order seen 0 -> 1 -> 2 only, the rest by poked tallies (k -> k+1); a death in an Elmyra room or boss room drops level to k-1 (or 0 after Elmyra catches Buster) and pays nothing until passed",
+    "map (mode 1) and partner pick (mode 2) screens: in_play False; the pick waits for A (Shirley: \"press the (A) button to decide\"), the map, STAGE CLEAR tally and stage intro pass with no button",
+    "START pauses in play (in_play False while paused)",
+    "boss rooms (4, 9, 14, 19, 23) are single screens: no boss damage term (boss HP not found), progress there is only x; camera y $00FC scrolls in areas 3, 6, 8, 11, 13, 17 (0..239, no page byte seen) and climbing pays up to 239 px; areas whose route goes down pay x only; the ending was not reached, won is never set"
    ]
   },
   {

@@ -49,6 +49,17 @@ PROGRESS_UNIT = 3000.0
 SCORE_UNIT = 200.0
 DEATH_FROM = 'dying'
 
+STYLE_FACTORS = dict(
+    jumps='jumps started ($001D 0 -> 1)',
+    coins='coins collected ($075E increments, mod 100)',
+    powerups='power-ups taken ($0756 increases: small -> big -> fire)',
+    run_time='decisions at running speed (|$0057| > 0x18, walking maximum)',
+    backtrack_px='pixels moved left within a level',
+    fireballs='fireballs thrown ($06CE increments)',
+    stomps='enemies stomped ($0484 stomp chain increments)',
+    knock_kills='enemies knocked off by fireball, shell, block bump or star (enemy state bit 5 rising, slot active)',
+)
+
 # 8-4 progress by part (measured 2026-11-13): castle x < 4096, then the water part (area type $074E 0, x 56..1090,
 # one exit pipe) and the castle again from x 4152 to the axe. Plain x would pay nothing from the water to x 3650
 # again, so the water part counts from WATER_BASE and the last castle part is shifted past it.
@@ -158,7 +169,27 @@ def boot(n):
 
 class Reader:
     def reset(self):
-        pass
+        self.f = dict.fromkeys(STYLE_FACTORS, 0)
+        self.prev = None
+
+    def factors(self, r, play, level, x):
+        state, coins, power, spd = int(r[0x1D]), int(r[0x75E]), int(r[0x756]), int(r[0x57])
+        fb, stomp = int(r[0x6CE]), int(r[0x484])
+        knock = tuple(bool(r[0xF + k]) and bool(r[0x1E + k] & 0x20) for k in range(5))
+        p = self.prev
+        if play and p is not None and p[4]:
+            f = self.f
+            f['jumps'] += state == 1 and p[0] == 0
+            f['coins'] += (coins - p[1]) % 100 if coins != p[1] else 0
+            f['powerups'] += max(0, power - p[2])
+            f['backtrack_px'] += max(0, p[5] - x) if level == p[3] else 0
+            f['fireballs'] += (fb - p[6]) % 256
+            f['stomps'] += max(0, stomp - p[7])
+            f['knock_kills'] += sum(k and not pk for k, pk in zip(knock, p[8]))
+        if play:
+            self.f['run_time'] += abs(spd - 256 if spd > 127 else spd) > 0x18
+        self.prev = (state, coins, power, level, play, x, fb, stomp, knock)
+        return dict(self.f)
 
     def observe(self, r):
         mode, task, routine = int(r[0x770]), int(r[0x772]), int(r[0x0E])
@@ -175,6 +206,7 @@ class Reader:
             elif x >= SMB84_WATER_BASE:
                 prog = x + SMB84_FINAL_SHIFT
         valid = mode == 1 and task == 3 and routine == 8
+        fac = self.factors(r, valid, level, x)
         return Signals(
             in_play=mode == 1 and task == 3,
             level=level,
@@ -188,5 +220,5 @@ class Reader:
             score=digits(r, range(0x7DD, 0x7E3)) * 10,
             game_over=mode == 3,
             won=mode == 2 and r[0x75F] == 7,   # OperMode 2 alone also fires at the 1-4..7-4 axes
-            extra=dict(routine=routine, task=task, area=int(r[0x760]), yscreen=int(r[0xB5])),
+            extra=dict(routine=routine, task=task, area=int(r[0x760]), yscreen=int(r[0xB5]), factors=fac),
         )

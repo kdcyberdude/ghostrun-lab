@@ -76,6 +76,21 @@ VAR_BITS = 20         # hashed table of the tries each situation already had (4 
 DOOR_NOW = ('t_key', 't_level', 't_move', 't_len', 't_age', 't_found', 't_code', 'prev_cell', 'prev_prog', 'since_death')
 
 
+def picture_key_parameters(dev, seed):
+    rgb = torch.tensor(RGB, dtype=torch.float32)
+    lum = (0.299 * rgb[:, 0] + 0.587 * rgb[:, 1] + 0.114 * rgb[:, 2]).to(dev)
+    g = torch.Generator().manual_seed(seed * 977 + 3)
+    mult = (torch.randint(1, 2 ** 62, (GH * GW,), generator=g, dtype=torch.int64) | 1).to(dev)
+    return lum, mult
+
+
+def picture_place_key(obs_last, emph_last, level, lum, mult, stride=1):
+    idx = obs_last[:, ::stride, ::stride].long() | (emph_last[:, ::stride].long() << 6).unsqueeze(-1)
+    y = F.adaptive_avg_pool2d(lum[idx].unsqueeze(1), (GH, GW)).flatten(1)
+    q = (y * (STEPS / 256.0)).long().clamp(0, STEPS - 1)
+    return (q * mult).sum(1) ^ ((level.long() + 1) * LEVEL_MIX)
+
+
 class Places:
     def __init__(self, n_games, N, level_slots, perm, k, T, units, per_level, dev, seed, readmit=False,
                  explorers=None, game_rows=None, share=False, var=0, var_k=2, var_per_level=16):
@@ -91,10 +106,7 @@ class Places:
         self.arch = [torch.empty(0, dtype=torch.int64, device=dev) for _ in range(n_games)]  # sorted archive keys
         self.stage0 = level_slots + perm
         self.cap = self.stage0 + T * units * k
-        rgb = torch.tensor(RGB, dtype=torch.float32)
-        self.lum = (0.299 * rgb[:, 0] + 0.587 * rgb[:, 1] + 0.114 * rgb[:, 2]).to(dev)
-        g = torch.Generator().manual_seed(seed * 977 + 3)
-        self.mult = (torch.randint(1, 2 ** 62, (GH * GW,), generator=g, dtype=torch.int64) | 1).to(dev)
+        self.lum, self.mult = picture_key_parameters(dev, seed)
         self.gen = torch.Generator(device=dev)
         self.gen.manual_seed(seed * 991 + 5)
         self.known = torch.empty(0, dtype=torch.int64, device=dev)    # sorted place keys seen in earlier rollouts
@@ -163,11 +175,8 @@ class Places:
 
     def keys(self, obs_last, emph_last, level, prog):
         """obs_last [B, 224, 240], emph_last [B, 224], level [B], prog [B] float (NaN = unknown) -> place key [B] int64."""
-        idx = obs_last.long() | (emph_last.long() << 6).unsqueeze(-1)
-        y = F.adaptive_avg_pool2d(self.lum[idx].unsqueeze(1), (GH, GW)).flatten(1)
-        q = (y * (STEPS / 256.0)).long().clamp(0, STEPS - 1)
         b = torch.nan_to_num(prog.float() * PROG_STEPS, nan=-1.0).floor().clamp(-1e6, 1e6).long() + 2
-        return (q * self.mult).sum(1) ^ ((level.long() + 1) * LEVEL_MIX) ^ (b * PROG_MIX)
+        return picture_place_key(obs_last, emph_last, level, self.lum, self.mult) ^ (b * PROG_MIX)
 
     @torch.no_grad()
     def step(self, env, t, gi, unit, a, sl, obs_last, emph_last, level, prog, fresh, key=None, counted=None,
@@ -591,6 +600,39 @@ class Places:
     def report(self, gi):
         lv, c = np.unique(self.slot_level[gi][self.slot_level[gi] >= 0], return_counts=True)
         return {int(a): int(b) for a, b in zip(lv, c)}
+
+    def seed_kage(self, env, path):
+        """Admit a bounded set of coordinate-keyed states from a verified controller replay."""
+        import slots
+
+        with np.load(path, allow_pickle=False) as source:
+            keys, levels = source['region_keys'], source['levels']
+            slot_key, slot_level = self.slot_key[0].copy(), self.slot_level[0].copy()
+            occupied = set(slot_key[slot_level >= 0].tolist())
+            dest, rows = [], []
+            for row, (key, level) in enumerate(zip(keys, levels, strict=True)):
+                if key in occupied or not 0 <= level < min(self.L, 15) or key >> 32 != level:
+                    continue
+                same = np.flatnonzero(slot_level == level)
+                empty = np.flatnonzero(slot_level == -1)
+                if len(same) < self.per_level and len(empty):
+                    target = int(empty[0])
+                else:
+                    candidates = [int(i) for i in same if i not in dest]
+                    if not candidates:
+                        continue
+                    target = max(candidates, key=lambda i: int(self._counts(
+                        torch.as_tensor([slot_key[i]], device=self.dev))[0]))
+                    occupied.discard(int(slot_key[target]))
+                occupied.add(int(key))
+                slot_key[target], slot_level[target] = key, level
+                dest.append(target)
+                rows.append(row)
+            if dest:
+                slots.write(env, 0, self.L + np.asarray(dest), {k: source[k][rows] for k in slots.FIELDS})
+                self.slot_key[0], self.slot_level[0] = slot_key, slot_level
+                self._sync_arch()
+        return len(dest)
 
     def report_var(self, gi):
         if not self.V:

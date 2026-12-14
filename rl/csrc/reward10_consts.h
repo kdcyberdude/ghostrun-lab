@@ -8,7 +8,7 @@
 #endif
 namespace rl10 {
 
-constexpr int kNumGames = 12;
+constexpr int kNumGames = 19;
 constexpr int kGame_smb = 0;
 constexpr int kGame_pacman = 1;
 constexpr int kGame_excitebike = 2;
@@ -21,6 +21,13 @@ constexpr int kGame_tecmobowl = 8;
 constexpr int kGame_kage = 9;
 constexpr int kGame_finalmission = 10;
 constexpr int kGame_punchout = 11;
+constexpr int kGame_adventureisland = 12;
+constexpr int kGame_bomberman = 13;
+constexpr int kGame_chipndale = 14;
+constexpr int kGame_superc = 15;
+constexpr int kGame_supertank = 16;
+constexpr int kGame_tinytoon = 17;
+constexpr int kGame_snowbros = 18;
 constexpr double kW_PROGRESS = 0x1.0000000000000p+0;  // 1.0
 constexpr double kW_LEVEL = 0x1.0000000000000p+0;  // 1.0
 constexpr double kW_DEATH = -0x1.999999999999ap-4;  // -0.1
@@ -48,6 +55,13 @@ constexpr GameConsts kGameConsts[kNumGames] = {
     {0x1.f400000000000p+9, 0x1.0000000000000p+0, 0x1.c200000000000p+12, -0x1.0624dd2f1a9fcp-12, 0, 0, 0},  // kage
     {0x1.e800000000000p+9, 0x1.f400000000000p+9, 0x1.c200000000000p+12, -0x1.0624dd2f1a9fcp-12, 0, 0, 0},  // finalmission
     {0x1.2000000000000p+8, 0x1.9000000000000p+6, 0x1.c200000000000p+12, -0x1.0624dd2f1a9fcp-12, 0, 1, 1},  // punchout
+    {0x1.0000000000000p+13, 0x1.f400000000000p+9, 0x1.c200000000000p+12, -0x1.0624dd2f1a9fcp-12, 0, 0, 0},  // adventureisland
+    {0x1.9000000000000p+6, 0x1.f400000000000p+9, 0x1.c200000000000p+12, -0x1.0624dd2f1a9fcp-12, 0, 0, 0},  // bomberman
+    {0x1.fc1fc148faf77p+12, 0x1.0000000000000p+0, 0x1.c200000000000p+12, -0x1.0624dd2f1a9fcp-12, 1, 1, 0},  // chipndale
+    {0x1.3880000000000p+12, 0x1.9000000000000p+6, 0x1.c200000000000p+12, -0x1.0624dd2f1a9fcp-12, 0, 0, 0},  // superc
+    {0x1.4000000000000p+4, 0x1.f400000000000p+9, 0x1.c200000000000p+12, -0x1.0624dd2f1a9fcp-14, 0, 0, 0},  // supertank
+    {0x1.7700000000000p+11, 0x1.f400000000000p+9, 0x1.c200000000000p+12, -0x1.0624dd2f1a9fcp-12, 0, 0, 0},  // tinytoon
+    {0x1.9000000000000p+6, 0x1.f400000000000p+9, 0x1.c200000000000p+12, -0x1.0624dd2f1a9fcp-12, 0, 0, 0},  // snowbros
 };
 #ifdef __CUDACC__
 __constant__ GameConsts d_kGameConsts[kNumGames] = {
@@ -63,6 +77,13 @@ __constant__ GameConsts d_kGameConsts[kNumGames] = {
     {0x1.f400000000000p+9, 0x1.0000000000000p+0, 0x1.c200000000000p+12, -0x1.0624dd2f1a9fcp-12, 0, 0, 0},  // kage
     {0x1.e800000000000p+9, 0x1.f400000000000p+9, 0x1.c200000000000p+12, -0x1.0624dd2f1a9fcp-12, 0, 0, 0},  // finalmission
     {0x1.2000000000000p+8, 0x1.9000000000000p+6, 0x1.c200000000000p+12, -0x1.0624dd2f1a9fcp-12, 0, 1, 1},  // punchout
+    {0x1.0000000000000p+13, 0x1.f400000000000p+9, 0x1.c200000000000p+12, -0x1.0624dd2f1a9fcp-12, 0, 0, 0},  // adventureisland
+    {0x1.9000000000000p+6, 0x1.f400000000000p+9, 0x1.c200000000000p+12, -0x1.0624dd2f1a9fcp-12, 0, 0, 0},  // bomberman
+    {0x1.fc1fc148faf77p+12, 0x1.0000000000000p+0, 0x1.c200000000000p+12, -0x1.0624dd2f1a9fcp-12, 1, 1, 0},  // chipndale
+    {0x1.3880000000000p+12, 0x1.9000000000000p+6, 0x1.c200000000000p+12, -0x1.0624dd2f1a9fcp-12, 0, 0, 0},  // superc
+    {0x1.4000000000000p+4, 0x1.f400000000000p+9, 0x1.c200000000000p+12, -0x1.0624dd2f1a9fcp-14, 0, 0, 0},  // supertank
+    {0x1.7700000000000p+11, 0x1.f400000000000p+9, 0x1.c200000000000p+12, -0x1.0624dd2f1a9fcp-12, 0, 0, 0},  // tinytoon
+    {0x1.9000000000000p+6, 0x1.f400000000000p+9, 0x1.c200000000000p+12, -0x1.0624dd2f1a9fcp-12, 0, 0, 0},  // snowbros
 };
 #endif
 
@@ -207,6 +228,11 @@ constexpr double kCastleBossUnits = 0x1.7700000000000p+10;
 constexpr double kTecmoPxPerYard = 0x1.999999999999ap+3;
 constexpr int kTecmoGoalX = 1456;
 constexpr double kFinalBossUnits = 0x1.2c00000000000p+8;
+constexpr double kFinalMidUnits = 0x1.4000000000000p+4;
+constexpr int kFinalStageTicks[5] = {640, 608, 798, 1086, 744};
+#ifdef __CUDACC__
+__constant__ int d_kFinalStageTicks[5] = {640, 608, 798, 1086, 744};
+#endif
 constexpr double kPunchProgressUnit = 0x1.2000000000000p+8;
 constexpr int kZeldaItemAddr[] = {0x657, 0x659, 0x65A, 0x65B, 0x65C, 0x65F, 0x660, 0x661, 0x662, 0x663, 0x664, 0x665, 0x666, 0x674, 0x675, 0x676};
 #ifdef __CUDACC__
@@ -217,6 +243,53 @@ constexpr int kZeldaItemCap[] = {3, 2, 1, 2, 1, 1, 1, 1, 2, 1, 1, 1, 1, 1, 1, 1}
 __constant__ int d_kZeldaItemCap[] = {3, 2, 1, 2, 1, 1, 1, 1, 2, 1, 1, 1, 1, 1, 1, 1};
 #endif
 constexpr int kZeldaNumItems = 16;
+
+constexpr double kAiBossShare = 0x1.0000000000000p-2;
+constexpr double kAiProgressUnit = 0x1.0000000000000p+13;
+constexpr double kSuperCBossUnits = 0x1.7700000000000p+10;
+struct CndRoute { int area, first, count; double area_start; };
+constexpr int kCndNumRoutes = 3;
+constexpr KageSeg kCndSegs[9] = {
+    {0x1.0000000000000p+4, 0x1.6700000000000p+10, 0x1.7800000000000p+10, 0x1.6700000000000p+10, 0x1.7400000000000p+10, 0x0.0p+0},
+    {0x1.7800000000000p+10, 0x1.6700000000000p+10, 0x1.7800000000000p+10, 0x1.7200000000000p+9, 0x1.5c00000000000p+9, 0x1.7400000000000p+10},
+    {0x1.7800000000000p+10, 0x1.7200000000000p+9, 0x1.5e00000000000p+10, 0x1.b300000000000p+9, 0x1.4cf663cd1ff30p+7, 0x1.1100000000000p+11},
+    {0x1.5e00000000000p+10, 0x1.b300000000000p+9, 0x1.9000000000000p+5, 0x1.b800000000000p+9, 0x1.51825ece76339p+10, 0x1.25cf663cd1ff3p+11},
+    {0x1.9000000000000p+5, 0x1.b800000000000p+9, 0x1.9000000000000p+5, 0x1.4a00000000000p+8, 0x1.1300000000000p+9, 0x1.ce9095a40d190p+11},
+    {0x1.9000000000000p+5, 0x1.4a00000000000p+8, 0x1.ae00000000000p+10, 0x1.9000000000000p+8, 0x1.a1ddd9dbd1abcp+10, 0x1.09a84ad2068c8p+12},
+    {0x1.8000000000000p+4, 0x1.2800000000000p+7, 0x1.7200000000000p+10, 0x1.2800000000000p+7, 0x1.6c00000000000p+10, 0x0.0p+0},
+    {0x1.7200000000000p+10, 0x1.6800000000000p+7, 0x1.7200000000000p+10, 0x1.5a00000000000p+9, 0x1.0000000000000p+9, 0x0.0p+0},
+    {0x1.7200000000000p+10, 0x1.5a00000000000p+9, 0x1.ae00000000000p+10, 0x1.5a00000000000p+9, 0x1.e000000000000p+7, 0x1.0000000000000p+9},
+};
+#ifdef __CUDACC__
+__constant__ KageSeg d_kCndSegs[9] = {
+    {0x1.0000000000000p+4, 0x1.6700000000000p+10, 0x1.7800000000000p+10, 0x1.6700000000000p+10, 0x1.7400000000000p+10, 0x0.0p+0},
+    {0x1.7800000000000p+10, 0x1.6700000000000p+10, 0x1.7800000000000p+10, 0x1.7200000000000p+9, 0x1.5c00000000000p+9, 0x1.7400000000000p+10},
+    {0x1.7800000000000p+10, 0x1.7200000000000p+9, 0x1.5e00000000000p+10, 0x1.b300000000000p+9, 0x1.4cf663cd1ff30p+7, 0x1.1100000000000p+11},
+    {0x1.5e00000000000p+10, 0x1.b300000000000p+9, 0x1.9000000000000p+5, 0x1.b800000000000p+9, 0x1.51825ece76339p+10, 0x1.25cf663cd1ff3p+11},
+    {0x1.9000000000000p+5, 0x1.b800000000000p+9, 0x1.9000000000000p+5, 0x1.4a00000000000p+8, 0x1.1300000000000p+9, 0x1.ce9095a40d190p+11},
+    {0x1.9000000000000p+5, 0x1.4a00000000000p+8, 0x1.ae00000000000p+10, 0x1.9000000000000p+8, 0x1.a1ddd9dbd1abcp+10, 0x1.09a84ad2068c8p+12},
+    {0x1.8000000000000p+4, 0x1.2800000000000p+7, 0x1.7200000000000p+10, 0x1.2800000000000p+7, 0x1.6c00000000000p+10, 0x0.0p+0},
+    {0x1.7200000000000p+10, 0x1.6800000000000p+7, 0x1.7200000000000p+10, 0x1.5a00000000000p+9, 0x1.0000000000000p+9, 0x0.0p+0},
+    {0x1.7200000000000p+10, 0x1.5a00000000000p+9, 0x1.ae00000000000p+10, 0x1.5a00000000000p+9, 0x1.e000000000000p+7, 0x1.0000000000000p+9},
+};
+#endif
+constexpr CndRoute kCndRoutes[3] = {
+    {0, 0, 6, 0x0.0p+0},
+    {1, 6, 1, 0x1.721fc148faf77p+12},
+    {2, 7, 2, 0x1.cd1fc148faf77p+12},
+};
+#ifdef __CUDACC__
+__constant__ CndRoute d_kCndRoutes[3] = {
+    {0, 0, 6, 0x0.0p+0},
+    {1, 6, 1, 0x1.721fc148faf77p+12},
+    {2, 7, 2, 0x1.cd1fc148faf77p+12},
+};
+#endif
+constexpr double kCndRouteLen = 0x1.fc1fc148faf77p+12;
+constexpr double kCndLookahead = 0x1.9000000000000p+8;
+constexpr double kCndMaxOff = 0x1.4000000000000p+7;
+constexpr double kCndBossShare = 0x1.999999999999ap-3;
+constexpr double kCndAreaPx = 0x1.0000000000000p+10;
 
 struct SmbGuideSeg { int start, tx, ty, pipe, vx, vy; };
 struct SmbGuideLevel { int level, area, first, count; };

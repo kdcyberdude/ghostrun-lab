@@ -137,6 +137,7 @@ struct Common {
     int dropout;     // 1: button dropout schedule on
     int no_render;   // benchmark only: 1 = skip drawing pictures
     int episode_level_end = -1;  // optional curriculum: end after this level's native transition
+    int episode_limit = 0;      // fixed decision cap in place of the progress-based stall timeout
     double guide_discount = 1.0;
     std::int32_t* ep_start = nullptr;  // [N] level the current episode started from, -1 = power-on (with lv_cap)
     std::int32_t* start_out = nullptr; // [N] output: ep_start of the episode that just finished (valid where done)
@@ -280,7 +281,7 @@ RLM_HD inline void reset_state(GameCtx& g, Common& c, int e) {
                 if (g.lv_deaths[s] >= 0 && pick-- == 0) lv = s;
         }
     }
-    if (c.attempt_limit > 0 && lv >= g.lv_levels) idle = 0;
+    if ((c.restore_exact && lv >= 0) || (c.attempt_limit > 0 && lv >= g.lv_levels)) idle = 0;
     const int k = lv < 0 && idle <= g.idle_tmpl ? idle : 0;   // snapshot used; frames beyond it are emulated
     std::uint32_t off = 0;
     for (int i = 0; i < g.nitems; ++i) {
@@ -320,13 +321,14 @@ RLM_HD inline void ph_finish(GameCtx& g, Common& c, int e) {
     const rl10::KeySet set{keys, g.key_cap};
     const rl10::Update u = rl10::update(
         g.game, g.b.cpu.ram + static_cast<std::uint64_t>(e) * nesle::cuda::kCpuRamBytes, kFramesPerDecision,
-        c.st[ge], set, c.guide_discount, c.grid_limit > 0, c.allow_skip, &g.table);
+        c.st[ge], set, c.guide_discount, c.grid_limit > 0 || c.episode_limit > 0, c.allow_skip, &g.table);
     const std::uint8_t* ram = g.b.cpu.ram + static_cast<std::uint64_t>(e) * nesle::cuda::kCpuRamBytes;
     const bool grid = c.grid_limit > 0;
     const bool attempt = !grid && c.attempt_limit > 0 && c.ep_start != nullptr && c.ep_start[ge] >= 0;
     const bool died = (grid || attempt) && (u.events & rl10::kEvDeath) != 0;
     const bool castle_clear = grid && g.game == rl10::kGame_smb && ram[0x770] == 2;
-    const bool limit = (grid && c.ep_len[ge] + 1 >= c.grid_limit) ||
+    const bool episode_cap = c.episode_limit > 0 && !u.done && c.ep_len[ge] + 1 >= c.episode_limit;
+    const bool limit = episode_cap || (grid && c.ep_len[ge] + 1 >= c.grid_limit) ||
         (attempt && (c.ep_len[ge] + 1 >= c.attempt_limit || (c.kill != nullptr && c.kill[ge] != 0)));
     const bool faulted = c.fault[ge] != 0;
     const bool level_clear = !faulted && (castle_clear || (!u.done && (u.events & rl10::kEvLevel) != 0 &&
@@ -335,7 +337,7 @@ RLM_HD inline void ph_finish(GameCtx& g, Common& c, int e) {
     // The SMB maze guide's potential is zero at every episode end (reward10.cuh). update() sees to that at its own
     // endings and when the level is left; an attempt's first death or limit is an end it does not know of. Left
     // unpaid there, a death kept the potential that a clear gives back, and dying at 7-4's Bowser beat clearing.
-    const double guide_end = attempt && g.game == rl10::kGame_smb && !u.done && !level_clear && c.st[ge].has_key
+    const double guide_end = (attempt || episode_cap) && g.game == rl10::kGame_smb && !u.done && !level_clear && c.st[ge].has_key
         ? -c.guide_discount * c.st[ge].key_d : 0.0;
     const float r = faulted ? 0.0f : grid ? -0.0001f + (level_clear ? 10.0f : died ? -0.5f : 0.0f)
                                                : static_cast<float>(u.reward + (done ? guide_end : 0.0));
@@ -369,7 +371,6 @@ RLM_HD inline void ph_finish(GameCtx& g, Common& c, int e) {
             ? static_cast<float>(c.st[ge].prev.progress / (g.game >= rl10::kNumGames ? g.table.progress_unit
                                  : rl10::RL10_ARR(kGameConsts)[g.game].progress_unit)) : NAN;
     if (c.cell_out != nullptr) c.cell_out[ge] = g.game == rl10::kGame_smb ? smb_grid_cell(ram, c.grid_cell_size) : -1;
-    for (int k = 0; k < c.ram_n; ++k) c.ram_out[static_cast<std::uint64_t>(ge) * c.ram_n + k] = ram[c.ram_addr[k] & 0x7FF];
     if (done) {
         if (c.start_out != nullptr) c.start_out[ge] = c.ep_start != nullptr ? c.ep_start[ge] : -1;
         float* inf = c.info + static_cast<std::uint64_t>(ge) * kInfo;
@@ -404,6 +405,7 @@ RLM_HD inline void ph_reset_frame(GameCtx& g, Common& c, int e) {
 }
 
 // First tracker update after the restart frames (no reward), episode counters, controls for the next decision.
+template <bool WriteRam = true>
 RLM_HD inline void ph_reset_finish_controls(GameCtx& g, Common& c, int e) {
     const int ge = g.offset + e;
     if (c.resetting[ge] != 0) {
@@ -421,9 +423,11 @@ RLM_HD inline void ph_reset_finish_controls(GameCtx& g, Common& c, int e) {
         c.cell_out[ge] = g.game == rl10::kGame_smb
             ? smb_grid_cell(g.b.cpu.ram + static_cast<std::uint64_t>(e) * nesle::cuda::kCpuRamBytes, c.grid_cell_size) : -1;
     // the RAM output after an episode start is the new episode's (like the picture), not the ended one's
-    for (int k = 0; k < c.ram_n; ++k)
-        c.ram_out[static_cast<std::uint64_t>(ge) * c.ram_n + k] =
-            g.b.cpu.ram[static_cast<std::uint64_t>(e) * nesle::cuda::kCpuRamBytes + (c.ram_addr[k] & 0x7FF)];
+    if constexpr (WriteRam) {
+        for (int k = 0; k < c.ram_n; ++k)
+            c.ram_out[static_cast<std::uint64_t>(ge) * c.ram_n + k] =
+                g.b.cpu.ram[static_cast<std::uint64_t>(e) * nesle::cuda::kCpuRamBytes + (c.ram_addr[k] & 0x7FF)];
+    }
     write_controls(g, c, ge);
 }
 

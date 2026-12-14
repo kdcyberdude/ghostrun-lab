@@ -12,6 +12,7 @@ void* rlenv_create(int ngames, const int* game_ids, const std::uint8_t* const* r
 int rlenv_num_envs(void* h);
 // Optional curriculum terminal at this native level transition; -1 keeps ordinary whole-game episodes.
 void rlenv_set_episode_level_end(void* h, int level);
+void rlenv_set_episode_limit(void* h, int decisions);  // > 0: fixed cap instead of the progress stall timeout
 void rlenv_set_guide_discount(void* h, double discount);  // shaping discount; must match the learner's gamma
 void rlenv_grid_attempts(void* h, std::int64_t* cells, int decision_limit, int cell_size);
 // Attempts (rlenv_core.cuh Common::attempt_limit): decision_limit > 0 turns them on for episodes started from a saved

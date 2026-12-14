@@ -73,7 +73,48 @@ struct Signals {
     bool won;
 };
 
-// ---- per-env state: tracker + reader (all games share one layout; unused fields stay zero) ----
+// ---- per-env state: tracker + reader (all games share one 272-byte layout; unused fields stay zero) ----
+struct FmState {
+    double boss_paid, boss_frac, boss_w;
+    int lvl, pos, ticks, still, bkey_lvl, bkey_ticks;
+    std::uint8_t slot_max[32];
+    bool has_lvl, has_pos, has_bkey;
+};
+struct AiState {
+    int lives_in_play;
+    bool has_lives;
+};
+struct BmState {
+    int stage, door, enemies0, soft0;
+    bool has_stage, captured, last_death_final, was_dying, over;
+};
+struct CndState {
+    double best_arc;
+    int zones, lives, respawn, n_areas;
+    std::uint8_t areas[32];
+    bool ee_low, killed, cleared, has_lives;
+    int zone_id;
+    bool has_zone;
+};
+struct ScState {
+    double boss;
+    int ykey, y_low, y_top, up, down, dy;
+    std::uint8_t boss_max[14];
+    bool has_ykey;
+};
+struct StState {
+    int lives, stage;
+    bool has_lives, has_stage, loaded;
+};
+struct TtState {
+    int prev_lives, level;
+    bool has_lives, dying;
+};
+struct SbState {
+    int floor, enemies0, boss_hp0;
+    bool has_floor, captured;
+};
+
 struct EnvState {
     // RewardTracker
     bool has_prev;
@@ -86,22 +127,34 @@ struct EnvState {
     bool done;
     std::uint8_t end_reason;
     bool overflow;  // a KeySet filled up: the reward of this env is no longer exact (reported, never silent)
-    // readers
+    // readers (keeps exact 272-byte ABI & identical field offsets for all existing games!)
     bool has_stage; int stage;           // castlevania, kage
-    bool has_floor; int floor_y;         // castlevania
-    std::uint32_t cells;                 // castlevania cells, zelda cells
-    std::uint32_t rooms;                 // zelda rooms
-    bool has_base; int base_items, base_containers;  // zelda
-    bool has_key; int key_a; int key_b; double key_d;  // excitebike (level, $4F), contra (level, screen), final (level, progress),
-                                                       // smb maze guide (has, level, -, last potential): keeps the saved layout
-    bool has_cam; int cam; double dist;  // excitebike
-    int core_max;                        // contra, final mission (boss_max)
-    double best_arc;                     // kage
-    bool has_own; int own; int opp;      // tecmo bowl
-    bool has_drive; double drive_start, drive_best;  // tecmo bowl
-    bool has_week; int week;             // tecmo bowl
-    bool has_fight; int fight; int damage; bool has_prev_hp; int prev_hp;  // punch-out
+    union {
+        struct {
+            bool has_floor; int floor_y;         // castlevania
+            std::uint32_t cells;                 // castlevania cells, zelda cells
+            std::uint32_t rooms;                 // zelda rooms
+            bool has_base; int base_items, base_containers;  // zelda
+            bool has_key; int key_a; int key_b; double key_d;  // excitebike, contra, smb maze guide
+            bool has_cam; int cam; double dist;  // excitebike
+            int core_max;                        // contra
+            double best_arc;                     // kage
+            bool has_own; int own; int opp;      // tecmo bowl
+            bool has_drive; double drive_start, drive_best;  // tecmo bowl
+            bool has_week; int week;             // tecmo bowl
+            bool has_fight; int fight; int damage; bool has_prev_hp; int prev_hp;  // punch-out
+        };
+        FmState fm;
+        AiState ai;
+        BmState bm;
+        CndState cnd;
+        ScState sc;
+        StState st;
+        TtState tt;
+        SbState sb;
+    };
 };
+static_assert(sizeof(EnvState) == 272, "EnvState ABI must remain 272 bytes for saved route/checkpoint compatibility");
 
 RL10_HD int u8(const std::uint8_t* r, int a) { return static_cast<int>(r[a]); }
 
@@ -504,7 +557,8 @@ RL10_HD Signals observe_kage(const std::uint8_t* r, EnvState& e) {
             progress = route_w + (1000.0 - route_w) * dmg;
         }
     }
-    const bool won = stage == 0 && mode == 0x6B && u8(r, 0xAE) == 0xFF && u8(r, 0x708) == 0x88 &&
+    // $6B lasts one frame. $6C preserves the signature across a four-frame decision.
+    const bool won = stage == 0 && (mode == 0x6B || mode == 0x6C) && u8(r, 0xAE) == 0xFF && u8(r, 0x708) == 0x88 &&
                      u8(r, 0x798) == 0x4F && u8(r, 0x7F8) == 0 && u8(r, 0x758) == 0x10 && hp > 0;
     Signals s = blank();
     s.in_play = play && hp > 0 && u8(r, 0xD1) == 0;
@@ -519,23 +573,50 @@ RL10_HD Signals observe_kage(const std::uint8_t* r, EnvState& e) {
 }
 
 RL10_HD Signals observe_finalmission(const std::uint8_t* r, EnvState& e) {
+    auto& f = e.fm;
     const bool game = u8(r, 0x02) == 4 && u8(r, 0x03) == 0;
     const int routine = u8(r, 0x38);
     const bool playing = game && routine == 4 && u8(r, 0x4F) >= 1 && u8(r, 0x85) == 0 && u8(r, 0x0E) == 0;
     const int level = u8(r, 0x1E);
-    double progress = static_cast<double>(u8(r, 0x4F) * 32 + u8(r, 0x4E));
-    if (game && routine == 4 && u8(r, 0x4D) == 0 && u8(r, 0x4F) >= 1) {
-        int hp = 0;
-        for (int a = 0x4A0; a < 0x4C0; ++a) hp = u8(r, a) > hp ? u8(r, a) : hp;
-        if (!e.has_key || e.key_a != level || e.key_d != progress) {
-            e.has_key = true; e.key_a = level; e.key_d = progress; e.core_max = 0;
+    const int page = u8(r, 0x4F), pos = page * 32 + u8(r, 0x4E);
+    if (!f.has_lvl || level != f.lvl) {
+        f.has_lvl = true; f.lvl = level; f.has_pos = false; f.has_bkey = false;
+        f.ticks = 0; f.still = 0; f.boss_paid = 0.0; f.boss_frac = 0.0; f.boss_w = 0.0;
+        for (int i = 0; i < 32; ++i) f.slot_max[i] = 0;
+    }
+    const int si = level < 5 ? level : 4;
+    if (game && routine == 4 && page >= 1) {
+        if (f.has_pos) {
+            const int d = pos - f.pos;
+            if (d > 0 && d <= 4) { f.ticks += d; f.still = 0; }
+            else if (d == 0) { f.still += 1; }
+            else { f.still = 0; }
+        } else {
+            f.still = 0;
         }
-        if (hp > e.core_max) e.core_max = hp;
-        if (e.core_max >= 20) {
-            const double boss = static_cast<double>(e.core_max - hp) / e.core_max;
-            progress += kFinalBossUnits * boss;
+        f.has_pos = true; f.pos = pos;
+        if (u8(r, 0x4D) == 0 || f.still >= 4) {
+            if (!f.has_bkey || f.bkey_lvl != level || f.bkey_ticks != f.ticks) {
+                f.boss_paid += f.boss_w * f.boss_frac;
+                f.has_bkey = true; f.bkey_lvl = level; f.bkey_ticks = f.ticks; f.boss_frac = 0.0;
+                for (int i = 0; i < 32; ++i) f.slot_max[i] = r[0x4A0 + i];
+                const bool end = f.ticks >= RL10_ARR(kFinalStageTicks)[si] - 8;
+                f.boss_w = end ? kFinalBossUnits : kFinalMidUnits;
+            }
+            long long sum_max = 0, sum_hp = 0;
+            for (int i = 0; i < 32; ++i) {
+                const std::uint8_t h = r[0x4A0 + i];
+                if (h > f.slot_max[i]) f.slot_max[i] = h;
+                if (f.slot_max[i] >= 20) { sum_max += f.slot_max[i]; sum_hp += h; }
+            }
+            if (sum_max > 0) {
+                const double boss = 1.0 - static_cast<double>(sum_hp) / static_cast<double>(sum_max);
+                if (boss > f.boss_frac) f.boss_frac = boss;
+            }
         }
     }
+    const double progress = 676.0 * static_cast<double>(f.ticks) / static_cast<double>(RL10_ARR(kFinalStageTicks)[si])
+                          + f.boss_paid + f.boss_w * f.boss_frac;
     const int pips = u8(r, 0x1C);
     Signals s = blank();
     s.in_play = playing;
@@ -546,6 +627,7 @@ RL10_HD Signals observe_finalmission(const std::uint8_t* r, EnvState& e) {
     s.has_health = true; s.health = (pips < 4 ? pips : 4) / 4.0;
     s.has_score = true; s.score = 10LL * (u8(r, 0x8A) | (u8(r, 0x8B) << 8) | (u8(r, 0x8C) << 16));
     s.game_over = game && (routine == 7 || routine == 8);
+    s.won = game && routine == 12;
     return s;
 }
 
@@ -569,6 +651,348 @@ RL10_HD Signals observe_punchout(const std::uint8_t* r, EnvState& e) {
     s.has_score = true; s.score = digits(r, 0x3E8, 0x3EE);
     s.game_over = loss || u8(r, 0x172) * 10 + u8(r, 0x173) > 0;
     s.won = winst && fight == 13;
+    return s;
+}
+
+RL10_HD Signals observe_adventureisland(const std::uint8_t* r, EnvState& e) {
+    auto& a = e.ai;
+    const bool started = u8(r, 0x3A) >= 1;
+    const int busy = u8(r, 0x44), demo = u8(r, 0x43) | u8(r, 0x40), lives = u8(r, 0x3F);
+    const bool play = started && demo == 0 && busy == 0;
+    if (play || !a.has_lives) { a.has_lives = true; a.lives_in_play = lives; }
+    double boss = 0.0;
+    if (u8(r, 0x38) == 3) {
+        const int need = 8 + 2 * u8(r, 0x37);
+        const int hits = u8(r, 0x671);
+        boss = kAiBossShare * kAiProgressUnit * static_cast<double>(hits < need ? hits : need) / static_cast<double>(need);
+    }
+    long long sc = 0;
+    for (int addr = 0x69B; addr < 0x6A2; ++addr) {
+        const int t = u8(r, addr);
+        sc = sc * 10 + (245 <= t && t <= 254 ? t - 245 : 0);
+    }
+    const bool won = started && demo == 0 && (u8(r, 0x46) != 0);
+    const bool dying = started && demo == 0 && !won && busy == 1;
+    Signals s = blank();
+    s.in_play = play;
+    s.level = u8(r, 0x37) * 4 + u8(r, 0x38);
+    s.progress = static_cast<double>(u8(r, 0x3B) * 128) + boss;
+    s.progress_valid = play;
+    s.dying = dying;
+    s.has_lives = true; s.lives = lives;
+    s.has_score = true; s.score = sc * 10LL;
+    s.game_over = dying && (a.lives_in_play <= 1 || lives == 0);
+    s.won = won;
+    return s;
+}
+
+RL10_HD Signals observe_bomberman(const std::uint8_t* r, EnvState& e) {
+    auto& b = e.bm;
+    const int stage = u8(r, 0x58);
+    const bool running = u8(r, 0x60) == 1;
+    const bool dying = u8(r, 0x5C) == 1 || u8(r, 0x5D) == 1;
+    const int lives = u8(r, 0x68);
+    const bool control = running && u8(r, 0x0B) == 1 && !dying;
+    int enemies = 0;
+    for (int a = 0x576; a < 0x580; ++a) if (r[a] != 0) ++enemies;
+    int soft = 0, first_door = -1;
+    for (int i = 0; i < 416; ++i) {
+        const std::uint8_t c = r[0x200 + i];
+        if (c == 2 || c == 4 || c == 5) ++soft;
+        if (c == 4 && first_door < 0) first_door = i;
+    }
+    if (!running) b.captured = false;
+    if (control && (!b.has_stage || stage != b.stage || !b.captured) && first_door >= 0 && enemies > 0) {
+        b.has_stage = true; b.stage = stage; b.door = first_door;
+        b.enemies0 = enemies; b.soft0 = soft; b.captured = true;
+    }
+    if (dying && !b.was_dying) b.last_death_final = (lives == 0);
+    else if (b.was_dying && !dying && b.last_death_final) b.over = true;
+    if (lives == 255) b.over = true;
+    b.was_dying = dying;
+    const int x = u8(r, 0x28), y = u8(r, 0x2A);
+    double progress = 0.0;
+    bool valid = false;
+    if (control && b.has_stage && stage == b.stage && b.enemies0 > 0) {
+        valid = true;
+        int killed = b.enemies0 - enemies;
+        if (killed < 0) killed = 0;
+        progress = 60.0 * static_cast<double>(killed) / static_cast<double>(b.enemies0);
+        if (b.soft0 > 0) {
+            int sd = b.soft0 - soft;
+            if (sd < 0) sd = 0;
+            progress += 5.0 * static_cast<double>(sd) / static_cast<double>(b.soft0);
+        }
+        const std::uint8_t dc = r[0x200 + b.door];
+        if (dc != 2 && dc != 4 && dc != 5) {
+            progress += 15.0;
+            if (enemies == 0) {
+                const int dist = abs(x - (b.door % 32)) + abs(y - (b.door / 32));
+                const double dterm = 1.0 - static_cast<double>(dist) / 40.0;
+                if (dterm > 0.0) progress += 20.0 * dterm;
+            }
+        }
+    }
+    Signals s = blank();
+    s.in_play = running && !b.over;
+    s.level = (stage < 50 ? stage : 50) - 1;
+    s.progress = progress;
+    s.progress_valid = valid;
+    s.dying = dying;
+    s.has_lives = true; s.lives = lives;
+    s.has_score = true; s.score = digits(r, 0x61, 0x68) * 100LL;
+    s.game_over = b.over;
+    s.won = stage > 50;
+    return s;
+}
+
+RL10_HD bool cnd_route_arc(const CndState& c, int area, double x, double y, double& out) {
+    if (area == 24) { out = kCndRouteLen; return true; }
+    const CndRoute* rt = nullptr;
+    for (int i = 0; i < kCndNumRoutes; ++i)
+        if (RL10_ARR(kCndRoutes)[i].area == area) { rt = &RL10_ARR(kCndRoutes)[i]; break; }
+    if (rt == nullptr) return false;
+    bool have = false; double bd = 0.0, barc = 0.0;
+    for (int k = 0; k < rt->count; ++k) {
+        const KageSeg& g = RL10_ARR(kCndSegs)[rt->first + k];
+        const double a = rt->area_start + g.acc;
+        if (a > c.best_arc + kCndLookahead) break;
+        const double num = (x - g.x0) * (g.x1 - g.x0) + (y - g.y0) * (g.y1 - g.y0);
+        const double q = num / (g.len * g.len);
+        const double m = 1.0 < q ? 1.0 : q;
+        const double t = 0.0 < m ? m : 0.0;
+        const double d = hypot_cr(g.x0 + t * (g.x1 - g.x0) - x, g.y0 + t * (g.y1 - g.y0) - y);
+        if (!have || d < bd) { have = true; bd = d; barc = a + t * g.len; }
+    }
+    if (!have || bd > kCndMaxOff) return false;
+    out = barc;
+    return true;
+}
+
+RL10_HD Signals observe_chipndale(const std::uint8_t* r, EnvState& e) {
+    auto& c = e.cnd;
+    const int mode = u8(r, 0x2E), zone_id = u8(r, 0x31), h = u8(r, 0x5B6);
+    const int x = u8(r, 0x6A) * 256 + u8(r, 0x68);
+    const int y = u8(r, 0x520) * 256 + u8(r, 0x510);
+    const int ee = u8(r, 0xEE);
+    const bool in_play = mode != 0 && mode != 1;
+    if (mode == 1 && c.killed) c.cleared = true;
+    if (in_play && (c.cleared || (c.has_zone && zone_id != c.zone_id))) {
+        c.zones += 1;
+        c.killed = c.cleared = c.ee_low = false;
+        c.n_areas = 0; c.best_arc = 0.0;
+    }
+    if (in_play) {
+        c.has_zone = true; c.zone_id = zone_id;
+        if (ee < 5) c.ee_low = true;
+        if (c.ee_low && ee >= 5) c.killed = true;
+    }
+    const bool game_over = mode == 1 && !c.killed && u8(r, 0x54) == 12;
+    const int lives = game_over ? -1 : (h & 0x7F);
+    if (c.has_lives && lives < c.lives) c.respawn = 60;
+    else if (c.respawn && x <= 64) c.respawn = 0;
+    else if (c.respawn) c.respawn -= 1;
+    c.has_lives = true; c.lives = lives;
+    const int area = u8(r, 0x6E);
+    const bool play = in_play && c.respawn == 0;
+    bool has_arc = false; double arc = 0.0;
+    if (c.zones == 0) {
+        if (play && cnd_route_arc(c, area, static_cast<double>(x), static_cast<double>(y), arc)) {
+            has_arc = true;
+            if (arc > c.best_arc) c.best_arc = arc;
+        }
+    } else if (play) {
+        int idx = -1;
+        for (int i = 0; i < c.n_areas; ++i) if (c.areas[i] == static_cast<std::uint8_t>(area)) { idx = i; break; }
+        if (idx < 0 && c.n_areas < 32) { idx = c.n_areas; c.areas[c.n_areas++] = static_cast<std::uint8_t>(area); }
+        if (idx >= 0) {
+            const double a = kCndAreaPx * static_cast<double>(idx) + static_cast<double>(x);
+            arc = a < kCndRouteLen ? a : kCndRouteLen;
+            has_arc = true;
+        }
+    }
+    if (has_arc) {
+        const double boss = c.ee_low ? static_cast<double>(ee < 5 ? ee : 5) / 5.0 : 0.0;
+        arc = (1.0 - kCndBossShare) * arc + kCndBossShare * kCndRouteLen * boss;
+    }
+    Signals s = blank();
+    s.in_play = in_play;
+    s.level = c.zones;
+    s.progress = has_arc ? arc : 0.0;
+    s.progress_valid = has_arc;
+    s.has_lives = true; s.lives = lives;
+    s.game_over = game_over;
+    s.won = (zone_id == 10 && area == 22 && c.killed);
+    return s;
+}
+
+RL10_HD Signals observe_superc(const std::uint8_t* r, EnvState& e) {
+    auto& c = e.sc;
+    const bool game = u8(r, 0x18) == 4;
+    const bool running = game && u8(r, 0x38) == 3;
+    const bool over = game && (u8(r, 0x38) == 6 || u8(r, 0x38) == 7);
+    const int level = u8(r, 0x50);
+    const bool valid = running && u8(r, 0xA0) == 2;
+    const int y = u8(r, 0x82) * 240 + u8(r, 0xFC);
+    if (valid) {
+        if (!c.has_ykey || c.ykey != level) {
+            c.has_ykey = true; c.ykey = level; c.y_low = y; c.y_top = y; c.up = 0; c.down = 0;
+        }
+        if (y > c.y_low) c.y_low = y;
+        if (y < c.y_top) c.y_top = y;
+        if (c.y_low - y > c.up) c.up = c.y_low - y;
+        if (y - c.y_top > c.down) c.down = y - c.y_top;
+        c.dy = c.up + c.down;
+    }
+    const int dy = (c.has_ykey && c.ykey == level) ? c.dy : 0;
+    if (valid && level == 0 && u8(r, 0x65) >= 13) {
+        int total = 0;
+        for (int i = 0; i < 14; ++i) {
+            const int h = u8(r, 0x676 + i);
+            if (8 <= h && h <= 16 && h > c.boss_max[i]) c.boss_max[i] = static_cast<std::uint8_t>(h);
+            total += c.boss_max[i];
+        }
+        if (total > 0) {
+            int dmg = 0;
+            for (int i = 0; i < 14; ++i) {
+                if (c.boss_max[i] > 0) {
+                    const int m = c.boss_max[i], h = u8(r, 0x676 + i);
+                    dmg += m - (h < m ? h : m);
+                }
+            }
+            const double b = static_cast<double>(dmg) / static_cast<double>(total);
+            if (b > c.boss) c.boss = b;
+        }
+    }
+    const int sa[3] = {0x7E5, 0x7E4, 0x7E3};
+    Signals s = blank();
+    s.in_play = running;
+    s.level = level;
+    s.progress = static_cast<double>(u8(r, 0x65) * 256 + u8(r, 0x64) * 8 + dy)
+               + (level == 0 ? kSuperCBossUnits * c.boss : 0.0);
+    s.progress_valid = valid;
+    s.dying = game && (u8(r, 0xA0) == 4 || u8(r, 0xA0) == 5);
+    s.has_lives = true; s.lives = over ? -1 : u8(r, 0x53);
+    s.has_score = true; s.score = bcd(r, sa, 3) * 10LL;
+    s.game_over = over;
+    s.won = game && (u8(r, 0x38) == 8 || (u8(r, 0x38) == 4 && level == 7));
+    return s;
+}
+
+RL10_HD Signals observe_supertank(const std::uint8_t* r, EnvState& e) {
+    auto& t = e.st;
+    const int stage = u8(r, 0x85), left = u8(r, 0x80);
+    if (!t.has_stage || stage != t.stage) { t.has_stage = true; t.stage = stage; t.loaded = false; }
+    if (left == 20) t.loaded = true;
+    const bool playing = t.loaded && left <= 20 && u8(r, 0x6B) == 0;
+    const int lives = u8(r, 0x51), base = u8(r, 0x68);
+    const bool base_dead = playing && base != 0x80 && base != 0xFF;
+    const bool lost_tank = playing && t.has_lives && lives < t.lives;
+    t.has_lives = true; t.lives = lives;
+    const bool game_over = base_dead || (playing && lives == 0);
+    Signals s = blank();
+    s.in_play = playing;
+    s.level = stage - 1;
+    s.progress = playing ? static_cast<double>(20 - left) : 0.0;
+    s.progress_valid = playing;
+    s.dying = lost_tank || base_dead;
+    s.has_lives = true; s.lives = lives;
+    s.has_score = true; s.score = digits(r, 0x15, 0x1C);
+    s.game_over = game_over;
+    s.won = playing && !game_over && stage > 35;
+    return s;
+}
+
+RL10_HD Signals observe_tinytoon(const std::uint8_t* r, EnvState& e) {
+    auto& t = e.tt;
+    const int mode = u8(r, 0x4C), lives = u8(r, 0x7E0);
+    const bool play = mode == 8 && u8(r, 0x4D) == 0;
+    if (mode == 15 || (t.has_lives && lives < t.prev_lives)) t.dying = true;
+    else if (mode == 8) t.dying = false;
+    t.has_lives = true; t.prev_lives = lives;
+    const int area = u8(r, 0x53);
+    if (mode == 8 && area <= 22) t.level = area;  // area 23 (0x17) is Duck Vader bonus ambush, not a level skip
+    const int sa[3] = {0x7F7, 0x7F6, 0x7F5};
+    const int x = u8(r, 0x82) * 256 + u8(r, 0xFD) + u8(r, 0x61);
+    const int climb = 239 - u8(r, 0xFC);
+    Signals s = blank();
+    s.in_play = play;
+    s.level = t.level;
+    s.progress = static_cast<double>(x + climb);
+    s.progress_valid = play && !t.dying;
+    s.dying = t.dying;
+    s.has_lives = true; s.lives = lives;
+    s.has_score = true; s.score = bcd(r, sa, 3) * 10LL;
+    s.game_over = mode == 15;
+    s.won = (mode == 16 && t.level >= 22);
+    return s;
+}
+
+RL10_HD Signals observe_snowbros(const std::uint8_t* r, EnvState& e) {
+    auto& b = e.sb;
+    const int mode = u8(r, 0x70);
+    const bool paused = u8(r, 0x51) != 0;
+    const int floor = u8(r, 0x73);
+    const int flags = u8(r, 0x6F);
+    const int lives_raw = u8(r, 0x76);
+    const bool won = (flags & 0x40) != 0 || (mode == 5 && floor >= 50);
+    const bool game_over = (mode == 5 && (lives_raw & 0x80) != 0) || (flags & 0x08) != 0;
+    const int p1_flag = u8(r, 0x450), p1_state = u8(r, 0x50E);
+    const bool dying = mode == 5 && !game_over && !won && (p1_flag == 0xFF || (0x12 <= p1_state && p1_state <= 0x15));
+    const bool in_play = mode == 5 && !paused && !game_over && !won && !dying && u8(r, 0x476) != 0;
+
+    const int enemies = u8(r, 0x85);
+    const bool is_boss = (floor % 10) == 9;
+    int cur_boss_hp = 0;
+    if (is_boss) {
+        for (int s = 2; s < 16; ++s)
+            if (r[0x450 + s] != 0 && r[0x37E + s] > 0) cur_boss_hp += u8(r, 0x37E + s);
+    }
+    if (!b.has_floor || floor != b.floor) {
+        b.has_floor = true; b.floor = floor; b.captured = false; b.enemies0 = 0; b.boss_hp0 = 0;
+    }
+    if (in_play && !b.captured && (enemies > 0 || cur_boss_hp > 0)) {
+        b.captured = true; b.enemies0 = enemies; b.boss_hp0 = cur_boss_hp;
+    }
+    if (is_boss && in_play && cur_boss_hp > b.boss_hp0) b.boss_hp0 = cur_boss_hp;
+
+    double progress = 0.0;
+    bool valid = false;
+    if (in_play && b.captured) {
+        if (is_boss && b.boss_hp0 > 0) {
+            valid = true;
+            const int dmg = b.boss_hp0 > cur_boss_hp ? b.boss_hp0 - cur_boss_hp : 0;
+            progress = 100.0 * static_cast<double>(dmg) / static_cast<double>(b.boss_hp0);
+        } else if (b.enemies0 > 0) {
+            valid = true;
+            const int killed = b.enemies0 > enemies ? b.enemies0 - enemies : 0;
+            int snow_pts = 4 * killed;
+            for (int s = 2; s < 16; ++s) {
+                const int fl = u8(r, 0x450 + s), st = u8(r, 0x50E + s);
+                if (fl == 0xD4) snow_pts += 4;
+                else if (fl == 0xC1 && 0x20 <= st && st <= 0x23) snow_pts += (st - 0x1F);
+            }
+            double snow_frac = static_cast<double>(snow_pts) / (4.0 * static_cast<double>(b.enemies0));
+            if (snow_frac > 1.0) snow_frac = 1.0;
+            progress = 85.0 * static_cast<double>(killed) / static_cast<double>(b.enemies0) + 15.0 * snow_frac;
+        }
+    }
+    long long sc = 0, p10 = 1;
+    for (int a = 0x733; a < 0x73B; ++a) {
+        const int d = u8(r, a);
+        if (d <= 9) sc += static_cast<long long>(d) * p10;
+        p10 *= 10;
+    }
+    Signals s = blank();
+    s.in_play = in_play;
+    s.level = floor < 49 ? floor : 49;
+    s.progress = progress;
+    s.progress_valid = valid;
+    s.dying = dying;
+    s.has_lives = true; s.lives = game_over ? -1 : (lives_raw & 0x7F);
+    s.has_score = true; s.score = sc;
+    s.game_over = game_over;
+    s.won = won;
     return s;
 }
 
@@ -646,7 +1070,14 @@ RL10_HD Signals observe(int game, const std::uint8_t* r, EnvState& e, KeySet set
         case kGame_tecmobowl: return observe_tecmobowl(r, e);
         case kGame_kage: return observe_kage(r, e);
         case kGame_finalmission: return observe_finalmission(r, e);
-        default: return observe_punchout(r, e);
+        case kGame_punchout: return observe_punchout(r, e);
+        case kGame_adventureisland: return observe_adventureisland(r, e);
+        case kGame_bomberman: return observe_bomberman(r, e);
+        case kGame_chipndale: return observe_chipndale(r, e);
+        case kGame_superc: return observe_superc(r, e);
+        case kGame_supertank: return observe_supertank(r, e);
+        case kGame_tinytoon: return observe_tinytoon(r, e);
+        default: return observe_snowbros(r, e);
     }
 }
 

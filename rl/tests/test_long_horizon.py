@@ -7,12 +7,27 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from train import Trainer
+from route_teacher import RouteTeacher
 
 
 def gae(reward, value, done, gamma=.999, lam=.99):
     T, N = reward.shape
     owner = SimpleNamespace(T=T, N=N, dev=reward.device, cfg=SimpleNamespace(gamma=gamma, lam=lam))
     return Trainer.gae(owner, SimpleNamespace(b_val=value, b_done=done), reward)
+
+
+def test_teacher_spreads_stages_through_a_pass_without_repeating_windows(tmp_path, monkeypatch):
+    stages = [0] * 7 + [1] * 2 + [2] * 4
+
+    def add_route(teacher, *_):
+        teacher.targets.extend({'level': level} for level in stages)
+        teacher.windows.extend([None] * len(stages))
+
+    monkeypatch.setattr(RouteTeacher, 'add_route', add_route)
+    teacher = RouteTeacher('kage', tmp_path / 'route.npz', 64, full_stage=True)
+    assert sorted(teacher.order) == list(range(len(stages)))
+    assert {stages[i] for i in teacher.order[:6]} == {0, 1, 2}
+    assert {stages[i] for i in teacher.order[-6:]} == {0, 1, 2}
 
 
 def test_delayed_reward_can_outweigh_early_penalty_inside_longer_window():
@@ -92,3 +107,68 @@ def test_advantages_are_normalised_by_the_policys_own_moves():
     out = Trainer.per_game_norm(owner, adv, own)
     assert abs(float(out[own].mean())) < 1e-5 and abs(float(out[own].std(unbiased=False)) - 1) < 1e-4
     assert float(Trainer.per_game_norm(owner, adv)[own].mean()) > 0.3     # the old statistics: own moves biased up
+
+
+def test_zero_reward_does_not_reset_the_exploration_drought():
+    rewards = torch.zeros(64, 4)
+    rewards[-1, 1] = 1
+    rewards[-1, 3] = -0.1
+    done = torch.zeros_like(rewards, dtype=torch.bool)
+    done[-4, 2] = True
+    buf = SimpleNamespace(b_rew=rewards, b_done=done)
+    owner = SimpleNamespace(
+        T=64, nb=0, bufs=[buf], dev='cpu', last=None, cuda=False,
+        cfg=SimpleNamespace(explore_eps=0.1, explore_pay=0.0, explore_after=64, lag=0, per_game_rollout=False),
+        styles=None, grid=None, cov=None, ramnov=None, sit=None, tryb=None, places=None, stuck=None,
+        x_drought=torch.tensor([64, 64, 3, 64]), x_place=torch.zeros(4, dtype=torch.bool),
+        apply_level_plan=lambda: None, rollout=lambda _: None, collect_episodes=lambda _: None, sync=lambda: None,
+    )
+    Trainer.collect(owner)
+    assert owner.x_drought.tolist() == [64, 0, 3, 64]
+
+
+def test_policy_seeded_hold_keeps_available_components_across_masks():
+    owner = SimpleNamespace(
+        cfg=SimpleNamespace(explore_after=0, explore_eps=1., explore_min=4, explore_max=4, explore_policy=1),
+        dev='cpu', gen_roll=torch.Generator().manual_seed(1), x_hold=torch.zeros(1, dtype=torch.long),
+        x_drought=torch.zeros(1, dtype=torch.long), x_parts=torch.zeros(5, 1, dtype=torch.long), x_tried=None,
+        x_stuck=torch.zeros(1, dtype=torch.bool), x_explorer=torch.zeros(1, dtype=torch.bool),
+        x_quiet=torch.zeros(1, dtype=torch.long), x_starts=torch.zeros((), dtype=torch.long),
+    )
+    model = SimpleNamespace(evaluate=lambda *_: (torch.zeros(1), None))
+    masks = torch.ones(1, 19, dtype=torch.bool)
+
+    def roll(proposal):
+        parts = [torch.tensor([part]) for part in proposal]
+        out, _, held = Trainer.explore(owner, model, None, masks, parts, torch.zeros(1), slice(None))
+        assert held.item()
+        return [x.item() for x in out]
+
+    assert roll([8, 2, 1, 0, 0]) == [8, 2, 1, 0, 0]
+    masks[:, 8] = False
+    assert roll([3, 0, 2, 0, 0]) == [3, 2, 1, 0, 0]
+    masks[:, 8] = True
+    assert roll([3, 0, 2, 0, 0]) == [8, 2, 1, 0, 0]
+    assert owner.x_hold.item() == 1 and owner.x_starts.item() == 1
+
+
+def test_task_outcomes_reward_either_winning_path_and_bound_distractions():
+    from train import task_return_reward
+    # Two ways through, a distracting loop, a game over, and a time limit.
+    T = 32
+    shaping = torch.zeros(T, 5)
+    shaping[:, 2] = 1000
+    level = torch.zeros_like(shaping, dtype=torch.bool)
+    end = torch.zeros_like(shaping)
+    end[-1] = torch.tensor([2, 2, 0, 1, 4])
+    level[-1, :2] = True
+    done = end != 0
+    reward, events = task_return_reward(shaping, level, end, done, 32, .995)
+    assert events[-1].tolist() == [2, 2, 0, -1, 0]
+    adv, _ = gae(reward, torch.zeros(T + 1, 5), done, .995, .98)
+    assert adv[0, 0] == adv[0, 1] > adv[0, 2] > adv[0, 4] > adv[0, 3]
+    assert reward[:, 2].max() <= 32 * (1 - .995) / 2
+    level[-1, 0] = False
+    end[-1, :2] = 6
+    _, events = task_return_reward(shaping, level, end, done, 32, .995)
+    assert events[-1, :2].tolist() == [1, 1]

@@ -25,10 +25,10 @@ from model import Policy, count_params  # noqa: E402
 OUTS = ['obs', 'emph', 'reward', 'done', 'masks', 'timeline', 'pads', 'events', 'parts']
 
 
-def equality(steps, per_game, seed=11):
+def equality(steps, per_game, seed=11, games=GAMES):
     kw = dict(seed=seed, sticky=True, idle_max=30, dropout=True)
-    g_env = RlEnv({g: per_game for g in GAMES}, device='cuda', **kw)
-    c_env = RlEnv({g: per_game for g in GAMES}, device='cpu', **kw)
+    g_env = RlEnv({g: per_game for g in games}, device='cuda', **kw)
+    c_env = RlEnv({g: per_game for g in games}, device='cpu', **kw)
     g_env.start(); c_env.start()
     gen = torch.Generator().manual_seed(seed)
     first_bad, dones = None, 0

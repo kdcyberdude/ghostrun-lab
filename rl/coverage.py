@@ -82,13 +82,43 @@ def smb_height(ram):
     return torch.where(play, r[:, 3] * 256 + r[:, 4], torch.full_like(r[:, 0], -1))
 
 
+def kage_camera_keys(ram):
+    """Stage and 16-pixel camera cells on both scrolling axes."""
+    stage, mode, hp, xl, xh, yl, yh = ram[..., [0x40, 2, 0x6F0, 0x22, 0x23, 0x24, 0x25]].long().unbind(-1)
+    x, y = ((xh << 8) | xl) >> 8, ((yh << 8) | yl) >> 8
+    key = make_key(stage, y >> 4, x | ((y & 15) << 8))
+    return torch.where((stage < 15) & (mode == 0) & (hp > 0), key, -1)
+
+
+def kage_block_keys(ram):
+    """Stage and 8-pixel player cells, including height above the first screen."""
+    # Scalar column views avoid transferring a newly built index tensor on every CUDA rollout stream.
+    stage, mode, hp, xl, xh, yl, yh = (ram[..., col].long() for col in (0x40, 2, 0x6F0, 0x610, 0x620, 0x630, 0x640))
+    x, y = ((xh << 8) | xl) >> 7, ((yh << 8) | yl) >> 7
+    key = (make_key(stage, y >> 6, x) << 6) | (y & 63)
+    return torch.where((stage < 15) & (mode == 0) & (hp > 0), key, -1)
+
+
+def kage_camera_jumps(ram, done):
+    """A discontinuity beyond one screen within the same stage."""
+    keys = kage_camera_keys(ram)
+    before, after = keys[:-1], keys[1:]
+    x = keys & 255
+    y = (keys >> 8) & 255
+    moved = ((x[1:] - x[:-1]).abs() > 16) | ((y[1:] - y[:-1]).abs() > 16)
+    return moved & (before >= 0) & (after >= 0) & (key_level(before) == key_level(after)) & ~done
+
+
 def key_level(keys):
     return keys >> 19
 
 
 class Coverage:
-    def __init__(self, n, device, rarity=0.0, blocks=0.0, block_half=100.0):
+    def __init__(self, n, device, rarity=0.0, blocks=0.0, block_half=100.0, game='smb'):
         self.n, self.device, self.rarity, self.blocks, self.block_half = n, device, rarity, blocks, block_half
+        self.camera_keys, self.block_keys = {
+            'smb': (smb_keys, smb_block_keys), 'kage': (kage_camera_keys, kage_block_keys),
+        }[game]
         if blocks > 0:
             self.bseen = torch.zeros(n, 1 << (BLOCK_BITS - 6), dtype=torch.int64, device=device)
             self.bfound = torch.zeros(n, dtype=torch.int64, device=device)
@@ -122,9 +152,9 @@ class Coverage:
     def begin(self, ram):
         """Training start: every console's first picture opens an episode (its cell is free)."""
         reset = torch.ones(self.n, dtype=torch.bool, device=self.device)
-        self._visit(smb_keys(ram), reset)
+        self._visit(self.camera_keys(ram), reset)
         if self.blocks > 0:
-            self._visit(smb_block_keys(ram), reset, self.bseen, self.bfound, BLOCK_BITS)
+            self._visit(self.block_keys(ram), reset, self.bseen, self.bfound, BLOCK_BITS)
 
     def step(self, ram_after, done, skip=None, start0=None):
         """One decision for all consoles: ram_after = RAM after it (after an end: the next episode's start).
@@ -137,7 +167,7 @@ class Coverage:
             self.ended.append(self.found[end].clone())
             if self.blocks > 0:
                 self.ended_blocks.append(self.bfound[end].clone())
-        keys = smb_keys(ram_after)
+        keys = self.camera_keys(ram_after)
         new = self._visit(keys, done)
         rew = (new & ~done)
         k = keys[rew & cnt]
@@ -150,7 +180,7 @@ class Coverage:
             self.bonus_sum += bonus.sum()
             self.bonus_n += rew.sum()
         if self.blocks > 0:
-            bkeys = smb_block_keys(ram_after)
+            bkeys = self.block_keys(ram_after)
             bnew = self._visit(bkeys, done, self.bseen, self.bfound, BLOCK_BITS) & ~done
             bc = bnew & cnt
             k = bkeys[bc]

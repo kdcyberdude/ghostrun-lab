@@ -66,10 +66,19 @@ def save_boot_entrance(env, gi, slot=0):
     write(env, gi, [slot], read(env, gi, [tmp]))
 
 
-def load_entrances(env, gi, path):
+def load_entrances(env, gi, path, missing_only=False):
     """An entrance archive (.npy: the slot arrays of an env with only level slots) -> this env's level slots."""
     tail = np.load(path)
     lay = env.level_layout(gi)
     cap = len(tail) // sum(sizes(lay).values())
     assert cap <= env.level_slots, 'archive has more level slots than this env'
-    write(env, gi, np.arange(cap), parse(tail, lay, cap))
+    record = parse(tail, lay, cap)
+    slots = np.arange(cap)
+    if missing_only:
+        existing = env.saved_levels()[env.games[gi]]
+        present = record['deaths'].copy().view(np.int32).ravel() >= 0
+        slots = np.array([lv for lv in slots[1:] if present[lv] and lv not in existing], dtype=np.int64)
+        if not slots.size:
+            return
+        record = {name: values[slots] for name, values in record.items()}
+    write(env, gi, slots, record)

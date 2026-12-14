@@ -47,6 +47,19 @@ def test_episode_ends_explorers_and_no_place_never_count():
     assert rn.count.sum() == 0
 
 
+def test_recorded_picture_places_scope_the_novelty_count():
+    n, T = 2, 40
+    rn = RamNovelty(1.0, 'cpu', warmup=0)
+    rn.steps.fill_(10000)
+    r = frames(n, T)
+    r[10:, :, 3] ^= 0xFF
+    places = torch.tensor([1, 2]).expand(T + 1, n)
+    done = torch.zeros(T, n, dtype=torch.bool)
+    learner = torch.ones(n, dtype=torch.bool)
+    assert torch.allclose(rn.apply(r, done, places, learner)[9], torch.ones(n))
+    assert torch.allclose(rn.apply(r, done, places, learner)[9], torch.full((n,), 2 ** -0.5))
+
+
 def test_cap_and_warmup():
     n, T = 2, 3
     rn = RamNovelty(0.5, 'cpu', warmup=10 ** 9)

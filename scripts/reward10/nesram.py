@@ -10,9 +10,12 @@ from pathlib import Path
 
 import numpy as np
 from PIL import Image
-import stable_retro as retro
-
-BUTTONS = list(retro.get_system_info('Nes')['buttons'])
+try:
+    import stable_retro as retro
+    BUTTONS = list(retro.get_system_info('Nes')['buttons'])
+except ImportError:
+    retro = None
+    BUTTONS = ['B', None, 'SELECT', 'START', 'UP', 'DOWN', 'LEFT', 'RIGHT', 'A']
 
 
 def mask(*names):

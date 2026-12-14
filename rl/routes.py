@@ -21,6 +21,7 @@ or the decision limit. Only saved console states are involved; nothing enters th
 """
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 
@@ -58,6 +59,9 @@ class Routes:
             s += k
         self.p = self.K + 1                           # solved from position p on
         self.seen = np.zeros((3, cap))                # decayed episodes / clears / decisions per start slot
+        self.boot = np.zeros(2)                       # power-on episodes and their decisions
+        self.route_ids = {}
+        self.exact_restore = False
 
     @classmethod
     def from_dir(cls, env, gi, directory, route_slots):
@@ -65,14 +69,25 @@ class Routes:
         recs = {lv: np.load(p) for lv, p in files(directory).items()}
         recs = {lv: r for lv, r in recs.items() if len(r['steps'])}
         lay = env.level_layout(gi)
-        for lv, r in recs.items():
-            saved = json.loads(str(r['meta']))['layout']
+        metadata = {lv: json.loads(str(r['meta'])) for lv, r in recs.items()}
+        for lv, m in metadata.items():
+            saved = m['layout']
             assert all(saved[k] == lay[k] for k in ('stride', 'key_cap', 'st')), f'route L{lv}: other env build'
         self = cls(env.level_slots, env.level_slots + route_slots, {lv: len(r['steps']) for lv, r in recs.items()})
         if recs:
+            self.exact_restore = all(m.get('exact_restore', False) for m in metadata.values())
             order = sorted(recs)
             ids = np.concatenate([self.slot0[lv] + np.arange(self.K[lv]) for lv in order])
-            slotlib.write(env, gi, ids, {k: np.concatenate([recs[lv][k] for lv in order]) for k in slotlib.FIELDS})
+            states = {k: np.concatenate([recs[lv][k] for lv in order]) for k in slotlib.FIELDS}
+            offset = 0
+            for lv in order:
+                end = offset + self.K[lv]
+                digest = hashlib.sha256()
+                for field in states.values():
+                    digest.update(np.ascontiguousarray(field[offset:end]))
+                self.route_ids[lv] = digest.hexdigest()
+                offset = end
+            slotlib.write(env, gi, ids, states)
         return self
 
     def slot(self, lv, pos):
@@ -110,12 +125,22 @@ class Routes:
         for lv in levels:
             for q, x in self.shares(lv).items():
                 full[self.slot(lv, q)] += fail[lv] * x
+        full /= self._mean_lengths(full > 0)
+        return full / full.sum()
+
+    def _mean_lengths(self, active):
         n, d = self.seen[0], self.seen[2]
         known = n >= 1.0
         mean = np.where(known, d / np.maximum(n, 1e-9), np.nan)
-        fill = np.nanmedian(mean[known & (full > 0)]) if (known & (full > 0)).any() else 1.0
-        full = full / np.maximum(np.where(np.isnan(mean), fill, mean), 1.0)
-        return full / full.sum()
+        fill = np.nanmedian(mean[known & active]) if (known & active).any() else 1.0
+        return np.maximum(np.where(np.isnan(mean), fill, mean), 1.0)
+
+    def restart_probability(self, weights, saved_share, boot_fallback):
+        """Convert a target share of decisions into a saved-state reset probability."""
+        # A capped episode is the initial estimate until finished power-on attempts accumulate.
+        boot = max((self.boot[1] + boot_fallback) / (self.boot[0] + 1.0), 1.0)
+        saved = np.dot(weights, self._mean_lengths(weights > 0))
+        return float(saved_share * boot / (saved_share * boot + (1.0 - saved_share) * saved))
 
     def add(self, start, cleared, length=None):
         """One rollout's finished episodes: start slot (int array, -1 power-on), whether the level was cleared and
@@ -123,10 +148,13 @@ class Routes:
         start, cleared = np.asarray(start, np.int64), np.asarray(cleared, bool)
         ok = start >= 0
         self.seen *= DECAY
+        self.boot *= DECAY
         np.add.at(self.seen[0], start[ok], 1.0)
         np.add.at(self.seen[1], start[ok], cleared[ok].astype(float))
         if length is not None:
-            np.add.at(self.seen[2], start[ok], np.asarray(length, float)[ok])
+            length = np.asarray(length, float)
+            np.add.at(self.seen[2], start[ok], length[ok])
+            self.boot += (int((~ok).sum()), float(length[~ok].sum()))
         n, c = self.seen[0], self.seen[1]
         for lv in range(self.L):
             p, rate = int(self.p[lv]), lambda q: c[self.slot(lv, q)] / n[self.slot(lv, q)]  # noqa: E731
@@ -149,15 +177,29 @@ class Routes:
         return out
 
     def state_dict(self):
-        return dict(K=self.K, p=self.p, seen=self.seen)
+        return dict(K=self.K, p=self.p, seen=self.seen, boot=self.boot, route_ids=self.route_ids)
 
     def load_state_dict(self, s):
         """A level whose route changed since the save starts its curriculum again; the others continue."""
-        same = s['K'] == self.K
-        self.p = np.where(same, s['p'], self.K + 1)
+        old_counts = s['K']
+        self.boot = np.array(s.get('boot', (0., 0.)), dtype=float, copy=True)
+        common = min(len(old_counts), self.L)
+        same = old_counts[:common] == self.K[:common]
+        for lv, digest in s.get('route_ids', {}).items():
+            if lv < common and lv in self.route_ids and digest != self.route_ids[lv]:
+                same[lv] = False
+        unchanged = np.flatnonzero(same)
+        self.p = self.K + 1
+        self.p[unchanged] = s['p'][unchanged]
         if 'seen' in s:
-            seen = s['seen'] if s['seen'].shape[0] == 3 else np.concatenate([s['seen'], np.zeros((1, self.cap))])
-            self.seen = seen * same[np.maximum(self.level_of, 0)]
+            seen = s['seen']
+            entrances, entrance_levels = seen[:, :len(old_counts)], unchanged
         else:   # saved by the first version (window average): its window start becomes the pointer
-            self.seen = s['slot'] * same[np.maximum(self.level_of, 0)]
-            self.seen[:, :self.L] = s['ent']
+            seen, entrances, entrance_levels = s['slot'], s['ent'], np.arange(common)
+        restored = np.zeros_like(self.seen)
+        restored[:len(entrances), entrance_levels] = entrances[:, entrance_levels]
+        old_slot0 = len(old_counts) + np.cumsum(old_counts) - old_counts
+        for lv in unchanged[self.K[unchanged] > 0]:
+            old, new, count = old_slot0[lv], self.slot0[lv], self.K[lv]
+            restored[:len(seen), new:new + count] = seen[:, old:old + count]
+        self.seen = restored

@@ -47,7 +47,172 @@
  "kage": {
   "rom": "Kage (Japan).nes",
   "sha256": "ee3a87feddf45ec99034cd4f4a7e34224c8eb0e0d3c881665f796aa184e1c78b",
-  "boot_frames": 1021
+  "boot_frames": 1021,
+  "factors": {
+   "scope": "Single-player Japan ROM. Observe each emulated frame, starting from a fresh run.",
+   "reader": "scripts/reward10/kage_factors.py",
+   "tests": "tests/test_kage_factors.py",
+   "ending_replay": "https://tasvideos.org/3153M",
+   "weapon_replay": "https://tasvideos.org/948M",
+   "measured": [
+    {
+     "id": "game_cleared",
+     "direction": "maximize",
+     "role": "primary",
+     "source": "Latch the final ending signature after all preceding stages clear.",
+     "check": "FCEUX replay reached the ending once at frame 35181. NeSLE replay reached the final boss without finishing."
+    },
+    {
+     "id": "stages_cleared",
+     "direction": "maximize",
+     "role": "progress",
+     "source": "$0040 advancing between consecutive stages from live play, plus the final ending.",
+     "check": "The full replay cleared stages 1 through 15 once in sequence, including seamless entries."
+    },
+    {
+     "id": "highest_stage_reached",
+     "direction": "maximize",
+     "role": "alternate_progress",
+     "source": "Highest live $0040 plus one.",
+     "check": "Boot reports 1 reached and 0 cleared. Reached stays 15 when the ending resets the raw stage byte."
+    },
+    {
+     "id": "current_stage_route_frontier",
+     "direction": "maximize",
+     "role": "progress_proxy",
+     "source": "Highest valid camera projection along the current stage's reference route, $0022-$0025.",
+     "check": "Forward motion raises it, idle and fall frames do not. All 11 routed stages passed 97% on both complete replays; a real stage clear can occur below 100%."
+    },
+    {
+     "id": "bosses_defeated",
+     "direction": "maximize",
+     "role": "progress",
+     "source": "One HP-to-zero event per known stage boss, identified by $0040/$0708/$0798 and $07F8.",
+     "check": "Six observed defeats in the full replay. Zero in an empty object slot does not count."
+    },
+    {
+     "id": "boss_health",
+     "direction": "minimize",
+     "role": "within_fight",
+     "source": "$07F8 when the identified boss is present, otherwise null.",
+     "check": "NeSLE saw maximum HP of 16, 16, 16, 32, 28, and 100 on entry. FCEUX first saw boss five at 27 after an immediate hit. Garuda reached 72 in NeSLE and 0 in FCEUX."
+    },
+    {
+     "id": "player_health",
+     "direction": "maximize",
+     "role": "survival_at_comparable_progress",
+     "source": "P1 vitality $06F0 in HP pips from 0 to 16, or null outside play except at the ending.",
+     "check": "Fresh boot 16, ordinary hit 15, fatal hit 0, and genuine continue restored 16."
+    },
+    {
+     "id": "melee_weapon",
+     "direction": "contextual",
+     "role": "equipment_type",
+     "source": "Melee attack selector $06B2 bits 0-1. Value 0 is katana and 3 is kusarigama.",
+     "check": "Both complete replays start with the katana and switch their attack selector when picking up the kusarigama in the last stage."
+    },
+    {
+     "id": "melee_range_tier",
+     "direction": "maximize",
+     "role": "equipment_at_comparable_progress",
+     "source": "Bits 2-3 of $0680 select the melee attack range tier (0-3).",
+     "check": "The ROM's attack routine masks these bits. Scroll pickups in the ending replay raised the tier, and a pit fall reduced it."
+    },
+    {
+     "id": "ammunition",
+     "direction": "contextual",
+     "role": "resource_remaining",
+     "source": "The active consumable count in $0662, including zero at depletion.",
+     "check": "The HUD showed 20 then 19 for a shuriken pickup and throw, and 05 then 04 for a bomb pickup and throw."
+    },
+    {
+     "id": "ammunition_weapon",
+     "direction": "contextual",
+     "role": "equipment_type",
+     "source": "$0671 selects shuriken (0) or bomb (1) while $0662 is positive.",
+     "check": "Both weapon types were confirmed against their pickup and projectile in the weapon replay."
+    },
+    {
+     "id": "ammunition_spent",
+     "direction": "contextual",
+     "role": "resource_spent",
+     "source": "Observable single-unit drops in $0662 between live frames of the same consumable type. A same-frame refill can mask spending.",
+     "check": "A throw consumed one unit, including the final throw at depletion. Pickups did not increment spending."
+    },
+    {
+     "id": "item_pickups",
+     "direction": "contextual",
+     "role": "resources_acquired",
+     "source": "Pickup routine sets $0601 to $21, removes a revealed object, and consumes its stage item record. Counts by item code from $0788-$078F.",
+     "check": "Two complete replays exercised all seven pickup codes. A capped scroll counted, revealing a box did not count, and post-boss healing did not count as a pickup."
+    },
+    {
+     "id": "deaths",
+     "direction": "minimize",
+     "role": "survival",
+     "source": "$06F0 reaches zero after live play.",
+     "check": "Sustained enemy contact caused one death across the full death animation and game-over screen."
+    },
+    {
+     "id": "continues_used",
+     "direction": "minimize",
+     "role": "survival",
+     "source": "$0044 decrement after a death.",
+     "check": "Death left the budget at 5. Choosing Continue moved it to 4 and incremented this count once."
+    },
+    {
+     "id": "involuntary_health_lost",
+     "direction": "minimize",
+     "role": "survival",
+     "source": "Sum of negative $06F0 deltas in play, excluding the thunder activation state $06A1=$0E. Includes pit damage.",
+     "check": "Contact lost 1 HP, a pit lost 4 HP, and a controlled thunder attack added 0 to this counter."
+    },
+    {
+     "id": "pit_falls",
+     "direction": "minimize",
+     "role": "hazard",
+     "source": "Entries into pit reposition state $06A1=$08.",
+     "check": "One in the FCEUX replay and three on the NeSLE route, all survived. Shares a cost with involuntary health lost."
+    },
+    {
+     "id": "thunder_health_spent",
+     "direction": "contextual",
+     "role": "resource_spent",
+     "source": "Negative $06F0 delta during activation state $06A1=$0E.",
+     "check": "Holding B on a safe start spent 8 HP. The full replay recorded 24 HP of thunder expenditure."
+    },
+    {
+     "id": "health_restored_in_play",
+     "direction": "contextual",
+     "role": "resource_recovered",
+     "source": "Positive $06F0 deltas between live frames within a stage, including pickups and post-boss recovery.",
+     "check": "The replay saw 38 HP restored. The test excludes the 16 HP from continuing. This total can rise after avoidable damage."
+    },
+    {
+     "id": "completion_frames",
+     "direction": "minimize",
+     "role": "successful_runs_only",
+     "source": "Emulated frames from first live gameplay to final ending, including transitions, pauses and continue time.",
+     "check": "Recorded 34,549 and 35,569 on the complete replays and null on failed or unfinished runs."
+    }
+   ],
+   "unverified": [
+    {
+     "id": "enemy_kills_and_damage",
+     "reason": "Regular object slots can despawn or be reused. Enemy-specific defeat and hit events need independent witnesses."
+    },
+    {
+     "id": "secrets_and_exploration",
+     "reason": "Route frontier measures progress along a reference path. Secret discovery and map completion need separate ground truth."
+    }
+   ],
+   "not_applicable": [
+    "score",
+    "currency",
+    "lives_remaining",
+    "time_remaining"
+   ]
+  }
  },
  "finalmission": {
   "rom": "Final Mission (J) [p1][!].nes",
@@ -58,5 +223,40 @@
   "rom": "Mike Tyson's Punch-Out!! (U) (PRG 0).nes",
   "sha256": "0435f6d9bcfeb474a592c3a950530a99c03a6f6cacff793dc88f822bb8cc6952",
   "boot_frames": 1950
+ },
+ "adventureisland": {
+  "rom": "Hudson's Adventure Island (U).nes",
+  "sha256": "b5cb5eb40e5926403be364bd151ef98fa433a5aa82b24470e483f2fd90f48956",
+  "boot_frames": 474
+ },
+ "bomberman": {
+  "rom": "Bomberman (U).nes",
+  "sha256": "4e57f08754a2ff7ec788245629fb70f99d4e003f66f86742566bca99c810a244",
+  "boot_frames": 305
+ },
+ "chipndale": {
+  "rom": "Chip 'n Dale Rescue Rangers (U) [!].nes",
+  "sha256": "b44ad2bd58d681e13eaa3b1bb6aa411be7cdf6bd79ab774492264c1a3c3e25a3",
+  "boot_frames": 492
+ },
+ "superc": {
+  "rom": "Super C (U).nes",
+  "sha256": "1ee5128a4e61a190ec53e7794cab262fa817f53bc1381e3220a0fe2e9bd163ef",
+  "boot_frames": 739
+ },
+ "supertank": {
+  "rom": "Super Tank (Battle City Pirate) (J) [p1].nes",
+  "sha256": "b686312e17da727ea4f927d4c2784e727b0115ded8ea632eb08f69964d91194b",
+  "boot_frames": 405
+ },
+ "tinytoon": {
+  "rom": "Tiny Toon Adventures (U).nes",
+  "sha256": "688fe19096d8060decf9581165d52400a6d9b1cab79e7ef4cf9a66a794baf45f",
+  "boot_frames": 934
+ },
+ "snowbros": {
+  "rom": "Snow Bros (U).nes",
+  "sha256": "5c7ab65f5ed5a00f2c6193e060423f05b5b88c1e937f5514686627a5e9529c58",
+  "boot_frames": 641
  }
 }

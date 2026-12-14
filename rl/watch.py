@@ -82,9 +82,11 @@ def header(run, rows):
     stopped = os.path.exists(os.path.join(run, 'STOP'))
     age = time.time() - r['time']
     state = f'{GREEN}running{END}' if alive and not stopped else f'{RED}stopped{END}'
+    hourly = r.get('decisions_per_gpu_hour')
+    efficiency = f'{hourly / 1e6:.2f}M decisions/GPU-hour   ' if hourly is not None else ''
     return [f'{BOLD}{os.path.basename(run)}{END}  {state}  last update {age:.0f}s ago  {time.strftime("%H:%M:%S")}',
             f'round {r["it"]}   moves {r["decisions"] / 1e6:.1f}M   speed {r["sps"]:.0f}/s   '
-            f'GPU use (MFU) {r.get("mfu", 0) * 100:.0f}%   power {r.get("power_w", 0):.0f}W',
+            f'{efficiency}power {r.get("power_w") or 0:.0f}W',
             f'randomness (entropy) {r["ent"]:.2f}   reward prediction {r["explained_var"]:.2f}   '
             f'policy change (KL) {r["kl"]:.3f}']
 

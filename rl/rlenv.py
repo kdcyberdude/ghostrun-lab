@@ -22,8 +22,8 @@ import torch
 
 RL = Path(__file__).resolve().parent
 ROOT = RL.parent
-NESLE_INC = Path(os.environ.get('NESLE_INC', ROOT / '.cache/nesle-src/cpp/include'))
-NESLE_ROM_CPP = Path(os.environ.get('NESLE_ROM_CPP', ROOT / '.cache/nesle-src/cpp/src/rom.cpp'))
+NESLE_INC = Path(os.environ.get('NESLE_INC', ROOT / '.cache/nesle-training-src/cpp/include'))
+NESLE_ROM_CPP = Path(os.environ.get('NESLE_ROM_CPP', ROOT / '.cache/nesle-training-src/cpp/src/rom.cpp'))
 BUILD = Path(os.environ.get('RL_BUILD', RL / 'build'))
 BOOT_DIR = Path(os.environ.get('RL_BOOT_DIR', ROOT / '.cache/rl/boot'))
 
@@ -46,7 +46,13 @@ END_NAMES = {0: 'none', 1: 'game_over', 2: 'won', 3: 'skip', 4: 'stall', 5: 'fau
 
 
 def _newer(out: Path, srcs) -> bool:
-    return not out.exists() or any(s.stat().st_mtime > out.stat().st_mtime for s in srcs)
+    if not out.exists():
+        return True
+    built = out.stat().st_mtime
+    deps = [*srcs, *(p for p in NESLE_INC.rglob('*') if p.suffix in ('.h', '.hpp', '.cuh'))]
+    if NESLE_ROM_CPP.is_file():
+        deps.append(NESLE_ROM_CPP)
+    return any(s.stat().st_mtime > built for s in deps)
 
 
 def build_cpu() -> Path:
@@ -115,6 +121,8 @@ def _load(path: Path):
         lib.rlenv_set_table.argtypes = [P, I, P, SZ]
     if hasattr(lib, 'rlenv_set_episode_level_end'):
         lib.rlenv_set_episode_level_end.argtypes = [P, I]
+    if hasattr(lib, 'rlenv_set_episode_limit'):
+        lib.rlenv_set_episode_limit.argtypes = [P, I]
     if hasattr(lib, 'rlenv_enable_level_starts'):
         lib.rlenv_enable_level_starts.argtypes = [P, I]
         lib.rlenv_set_level_plan.argtypes = [P, I, ctypes.c_double, P]
@@ -341,7 +349,7 @@ class RlEnv:
                                 len(addrs))
 
     def set_restore_exact(self, on=True):
-        """Starts from a saved slot play no restart frames: the first decision acts on the saved state itself."""
+        """Starts from a saved slot skip idle and restart frames so the first decision acts on the saved state."""
         self.lib.rlenv_set_restore_exact(self.h, int(on))
 
     def set_attempt_through(self, on=True):
@@ -446,6 +454,12 @@ class RlEnv:
 
     def set_episode_level_end(self, level):
         self.lib.rlenv_set_episode_level_end(self.h, int(level))
+
+    def set_episode_limit(self, decisions):
+        """Replace the progress-based stall timeout with a fixed cap. Zero restores the regular timeout."""
+        if decisions < 0:
+            raise ValueError('episode decision limit must be nonnegative')
+        self.lib.rlenv_set_episode_limit(self.h, int(decisions))
 
     def start(self):
         if self.lib.rlenv_start(self.h, self._stream()) != 0:

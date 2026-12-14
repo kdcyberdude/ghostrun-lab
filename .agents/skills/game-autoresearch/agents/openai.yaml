@@ -1,0 +1,4 @@
+interface:
+  display_name: "Game Autoresearch"
+  short_description: "Deep multi-subagent game rules scan, Adversarial Truth Gate, side-track Master Rust Builder swarm + real-asset HTML verifier, early Modal throughput optimization, trace/horizon RL routing, and Behavior Runner + fresh-context Checker Agent"
+  default_prompt: "Use $game-autoresearch to set up the contract, run a parallel multi-subagent deep scan to produce GAME_ONTOLOGY.md (rules, core human loop, side-effects, trace availability), pass the $0 Adversarial Truth Gate, wrap or recreate a fast simulator (via a side-track Master Rust Builder subagent swarm when Rust is needed) with a parallel real-asset visual verifier + Behavior Runner, optimize throughput early on Modal L40S/H100, and iterate with a fresh-context BehaviorChecker subagent."

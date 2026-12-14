@@ -96,9 +96,10 @@ class HLGauss:
 
 
 class Policy(nn.Module):
-    def __init__(self, core=512, mlp_mult=4, cnn=(32, 64, 64), stem=16, bins=101, moods=0, ram=False):
+    def __init__(self, core=512, mlp_mult=4, cnn=(32, 64, 64), stem=16, bins=101, moods=0, ram=False, style_film=False):
         super().__init__()
         self.ram = ram
+        self.style_film = bool(style_film) and moods > 0
         RAM_IN, RAM_D = 32, 64
         if ram:
             self.register_buffer('bit_shift', torch.arange(8, dtype=torch.uint8), persistent=False)
@@ -123,6 +124,19 @@ class Policy(nn.Module):
         self.inp = nn.Linear(c + 64 + sum(SIZES) + moods + (RAM_IN if ram else 0), core)
         self.blocks = nn.Sequential(SimbaBlock(core, mlp_mult), SimbaBlock(core, mlp_mult))
         self.ln = nn.LayerNorm(core)
+        if self.style_film:
+            # Zero-init spatial 4x4 quadrant residual + 3-layer FiLM style conditioning (identity at warm-start).
+            self.spatial_grid = nn.Linear(c * 16, core)
+            nn.init.zeros_(self.spatial_grid.weight)
+            nn.init.zeros_(self.spatial_grid.bias)
+            self.mood_emb = nn.Embedding(moods, core)
+            nn.init.normal_(self.mood_emb.weight, std=0.05)
+            self.film0 = nn.Linear(core, 2 * core)
+            self.film1 = nn.Linear(core, 2 * core)
+            self.film2 = nn.Linear(core, 2 * core)
+            for fl in (self.film0, self.film1, self.film2):
+                nn.init.zeros_(fl.weight)
+                nn.init.zeros_(fl.bias)
         self.gru = nn.GRUCell(core, core)
         self.core = core
         # ordered heads: part k sees the core and embeddings of parts 0..k-1
@@ -140,7 +154,8 @@ class Policy(nn.Module):
         """obs [B,4,224,240] uint8 colour numbers, emph [B,4,224] -> [B,12,224,240] in [0,1] (FCEUX colours), built
         once in `dtype` and already in channels-last memory (the layout the convolutions use). pad: [B,16,...] with a
         zero 4th channel per frame."""
-        if pad and obs.is_cuda and dtype is not None:
+        # Older CUDA devices can use the same palette lookup through PyTorch.
+        if pad and obs.is_cuda and dtype is not None and torch.cuda.get_device_capability(obs.device)[0] >= 8:
             from fused import rgb16
             return rgb16(obs.contiguous(), emph.contiguous(), self.palette4.to(dtype)).permute(0, 3, 1, 2)
         idx = obs.long() | (emph.long() << 6).unsqueeze(-1)
@@ -180,14 +195,25 @@ class Policy(nn.Module):
             x = fused_stem(obs, emph, self.palette, self.stem.weight, self.stem.bias, dt)
         else:
             x = self.stem_conv(obs, emph, dt)
-        x = self.cnn(x)
-        x = F.relu(x).mean((2, 3))
+        x_feat = F.relu(self.cnn(x))
+        x = x_feat.mean((2, 3))
         t = F.relu(self.timeline(timeline.float().flatten(1)))
         p = torch.cat([F.one_hot(prev_parts[k], n) for k, n in enumerate(SIZES)], 1).to(x.dtype)
         extra = [F.one_hot(mood, self.moods).to(x.dtype)] if self.moods else []
         if self.ram:
             extra.append(F.relu(self.ram_in(self.bits(ram).flatten(1).to(x.dtype))))
         z = self.inp(torch.cat([x, t.to(x.dtype), p] + extra, 1))
+        if self.style_film:
+            sp = F.adaptive_avg_pool2d(x_feat, (4, 4)).flatten(1)
+            z = z + self.spatial_grid(sp)
+            m = self.mood_emb(mood).to(z.dtype)
+            s0, b0 = self.film0(m).chunk(2, -1)
+            z = self.blocks[0](z) * (1.0 + s0) + b0
+            s1, b1 = self.film1(m).chunk(2, -1)
+            z = self.blocks[1](z) * (1.0 + s1) + b1
+            z = self.ln(z)
+            s2, b2 = self.film2(m).chunk(2, -1)
+            return z * (1.0 + s2) + b2
         return self.ln(self.blocks(z))
 
     def recur(self, z, h, starts):

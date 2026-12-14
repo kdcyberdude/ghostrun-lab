@@ -31,6 +31,9 @@ from fceux_palette import RGB  # noqa: E402
 from model import Policy, pack  # noqa: E402
 from rlenv import RlEnv, GAMES, END_NAMES, boot_pads, PART_NAMES, NUM_PARTS  # noqa: E402
 from coverage import Coverage  # noqa: E402
+from play_styles import (KAGE_FAILURE_COST, KAGE_STYLES_V2, LEVEL, V2_FACTORS, kage_failure_penalty,  # noqa: E402
+                         kage_outcome, kage_progress, kage_task_reward, style_names, style_scorer)
+from progress_reward import no_progress_penalty  # noqa: E402
 
 PAL = np.array(RGB, np.uint8)
 PAD_NAMES = ((4, 'UP'), (5, 'DN'), (6, 'LT'), (7, 'RT'), (0, 'A'), (1, 'B'), (3, 'ST'), (2, 'SL'))
@@ -83,7 +86,8 @@ class Mp4Writer:
 
 @torch.no_grad()
 def evaluate(model, dev, out, steps=100000, seed=12345, amp_dtype=torch.float16, games=None, video_dir=None, tag='',
-             greedy=True, dropout=True, allow_skip=False, start_level=None, archive=None):
+             greedy=True, dropout=True, allow_skip=False, start_level=None, archive=None, fixed_limit=False,
+             play_styles='', style=None, gamma=0.995, record_video=True):
     """Plays until every env's first episode ends (game over, won, skipped level, stall) - `steps` is only a safety
     cap. Videos go to video_dir (default: out) as TAG_NAME.mp4. A RAM-input model (Policy ram=True) gets the RAM; SMB
     plays also report `cells`, the camera positions reached (rl/coverage.py)."""
@@ -95,9 +99,17 @@ def evaluate(model, dev, out, steps=100000, seed=12345, amp_dtype=torch.float16,
     # The CPU build (bit-identical to the GPU env) plays the envs: a GPU step costs the same ~0.45 s however few
     # envs it has. The model runs on `dev`.
     K = getattr(model, 'moods', 0)
-    per = max(1, K)
+    names_by_style = style_names(play_styles) if play_styles else ()
+    if play_styles and (games != ['kage'] or K != len(names_by_style)):
+        raise ValueError('Kage play-style evaluation needs the corresponding checkpoint and Kage only')
+    if style is not None and style not in names_by_style:
+        raise ValueError('--style needs a named Kage play-style checkpoint')
+    selected = [names_by_style.index(style)] if style is not None else list(range(max(1, K)))
+    per = len(selected)
     lc = 64 if start_level is not None else 0
     env = RlEnv({g: per for g in games}, device='cpu', seed=seed, sticky=False, idle_max=0, dropout=dropout, level_cap=lc)
+    if fixed_limit:
+        env.set_episode_limit(steps)
     if start_level is not None:     # every episode starts from this saved level start (the run's archive)
         import slots as slotlib
         assert len(env.games) == 1, 'level-start plays take one game (one archive)'
@@ -108,7 +120,7 @@ def evaluate(model, dev, out, steps=100000, seed=12345, amp_dtype=torch.float16,
     if allow_skip:
         env.set_allow_skip(True)
     use_ram = getattr(model, 'ram', False)
-    if use_ram or 'smb' in games:
+    if use_ram or 'smb' in games or play_styles:
         env.bind_ram(range(2048))
     env.start()
     cov = Coverage(env.n, 'cpu') if 'smb' in games else None
@@ -117,17 +129,23 @@ def evaluate(model, dev, out, steps=100000, seed=12345, amp_dtype=torch.float16,
     was_training = model.training
     model.eval()
     n = env.n
+    styles = style_scorer(play_styles, n, 'cpu', gamma) if play_styles else None
+    if styles is not None:
+        styles.visit(env.ram, torch.ones(n, dtype=torch.bool))
+    generator = torch.Generator(device=dev).manual_seed(seed)
     h = torch.zeros(n, model.core, device=dev)
     prev = [torch.zeros(n, dtype=torch.long, device=dev) for _ in range(5)]
     alive = torch.ones(n, dtype=torch.bool, device=dev)
-    names = [g if not K else f'{g}_mood{z}' for g in env.games for z in range(per)]
+    names = [f'{g}_{names_by_style[z]}' if play_styles else f'{g}_mood{z}' if K else g
+             for g in env.games for z in selected]
     if start_level is not None:
         where = f'{start_level // 4 + 1}-{start_level % 4 + 1}' if env.games[0] == 'smb' else f'L{start_level}'
         names = [f'{nm}_from_{where}' for nm in names]
     gnames = [g for g in env.games for _ in range(per)]
-    mood = torch.arange(n, device=dev) % per if K else None
+    cpu_mood = torch.tensor(selected).repeat(len(env.games)) if K else None
+    mood = cpu_mood.to(dev) if K else None
     pre = f'{tag}_' if tag else ''
-    videos = [Mp4Writer(vdir / f'{pre}{name}.mp4', h=224 + STRIP_H) for name in names]
+    videos = [Mp4Writer(vdir / f'{pre}{name}.mp4', h=224 + STRIP_H) for name in names] if record_video else []
     pads = [bytearray(boot_pads(g)) + bytes(4) for g in gnames]
     smb_cols = ',world_level,area,camera_x,mario_x,mario_y,lives,new_position,positions_so_far'
     rows = [['decision,buttons_frame1,buttons_frame2,buttons_frame3,buttons_frame4' + (smb_cols if g == 'smb' else '')]
@@ -138,19 +156,29 @@ def evaluate(model, dev, out, steps=100000, seed=12345, amp_dtype=torch.float16,
             r['start_level'] = start_level
     if K:
         for i, r in enumerate(res):
-            r['mood'] = i % per
+            r['mood'] = selected[i % per]
+            if styles is not None:
+                r.update(style=names_by_style[r['mood']], style_return=0.0, new_regions=0, clear_snapshots=[])
     parts_sum = np.zeros((n, NUM_PARTS))
     for t in range(steps):
         with torch.autocast(torch.device(dev).type, dtype=amp_dtype, enabled=amp_dtype != torch.float32):
             z = model.encode(env.obs.to(dev), env.emph.to(dev), env.timeline.to(dev), prev, mood,
                              env.ram.to(dev) if use_ram else None)
         h = model.gru(z.float(), h)
-        parts, _ = model.act(h, env.masks.to(dev), greedy=greedy)
+        parts, _ = model.act(h, env.masks.to(dev), greedy=greedy, generator=generator if not greedy else None)
         env.actions.copy_(pack(parts).cpu())
+        if styles is not None:
+            before = env.ram.clone()
         env.step()
         prev = parts
         a = alive.cpu().numpy()
         rew, done, info = env.reward.cpu().numpy(), env.done.cpu().numpy(), env.info.cpu().numpy()
+        if styles is not None:
+            finished = env.done.bool()
+            milestone, failed = kage_outcome(finished, env.info[:, 2], env.parts[:, LEVEL] > 0)
+            preference, explored = styles.preference(before, env.ram, finished, milestone, cpu_mood)
+            waiting = no_progress_penalty(kage_progress(env.parts) | milestone, finished, gamma, KAGE_FAILURE_COST)
+            style_reward = kage_task_reward(env.parts) + preference - kage_failure_penalty(env.info[:, 2], failed) - waiting
         if cov is not None:
             found_before = cov.found.clone()
             cov.step(env.ram, env.done.bool())
@@ -161,6 +189,17 @@ def evaluate(model, dev, out, steps=100000, seed=12345, amp_dtype=torch.float16,
                 continue
             r = res[i]
             r['ret'] += float(rew[i]); r['decisions'] += 1; r['events'] += int(ev[i] != 0)
+            if styles is not None:
+                r['style_return'] += float(style_reward[i])
+                r['new_regions'] += int(explored[i])
+                if milestone[i]:
+                    cleared = 15 if done[i] and info[i, 2] == 2 else int(info[i, 4] if done[i] else env.ram[i, 0x40])
+                    r['clear_snapshots'].append(dict(stage=cleared, hp=int(before[i, 0x6F0]),
+                                                     range_tier=(int(before[i, 0x680]) >> 2) & 3,
+                                                     ammo=int(before[i, 0x662])))
+                    if play_styles == 'kage-v2':
+                        r['clear_snapshots'][-1].update(zip(V2_FACTORS, styles.last_factors[i].tolist()))
+                        r['clear_snapshots'][-1]['style_score'] = float(styles.last_score[i])
             parts_sum[i] += env.parts[i].numpy()
             pads[i] += bytes(pd[i].tolist())
             row = f"{r['decisions']}," + ','.join(pad_names(int(x)) for x in pd[i])
@@ -176,7 +215,7 @@ def evaluate(model, dev, out, steps=100000, seed=12345, amp_dtype=torch.float16,
                 if cov is not None and gnames[i] == 'smb':
                     r['cells'] = int(found_before[i])
                 alive[i] = False
-            else:  # (after an end the pictures are already the next episode's start)
+            elif videos:  # (after an end the pictures are already the next episode's start)
                 o, e = last[0][i].astype(np.int32), last[1][i].astype(np.int32)
                 videos[i].write(np.concatenate([PAL[o | (e[:, None] << 6)], pad_strip(int(pd[i][-1]))], 0))
         if not alive.any():
@@ -185,8 +224,9 @@ def evaluate(model, dev, out, steps=100000, seed=12345, amp_dtype=torch.float16,
         if cov is not None and gnames[i] == 'smb' and 'cells' not in res[i]:
             res[i]['cells'] = int(cov.found[i])    # still playing at the step cap
         res[i]['parts'] ={k: round(float(v), 4) for k, v in zip(PART_NAMES, parts_sum[i])}
-        res[i]['video'] = str(videos[i].path)
-        videos[i].close()
+        if videos:
+            res[i]['video'] = str(videos[i].path)
+            videos[i].close()
         (out / f'{name}.pads.bin').write_bytes(bytes(pads[i]))
         (out / f'{name}.decisions.csv').write_text('\n'.join(rows[i]) + '\n')
     (out / 'summary.json').write_text(json.dumps(res, indent=1))
@@ -207,6 +247,10 @@ if __name__ == '__main__':
     ap.add_argument('--threads', type=int, default=0)
     ap.add_argument('--video-dir', default=None)
     ap.add_argument('--tag', default='')
+    ap.add_argument('--style', choices=KAGE_STYLES_V2, help='play a single style from a named-style checkpoint')
+    ap.add_argument('--sample', action='store_true', help='sample policy actions instead of selecting them greedily')
+    ap.add_argument('--no-video', action='store_true', help='report metrics and controller traces without encoding video')
+    ap.add_argument('--seed', type=int, default=12345)
     ap.add_argument('--starts', default='', help='comma list of saved level starts to play from (instead of power-on)')
     ap.add_argument('--archive', default='', help='level-start archive .npy (the run\'s level_starts_GAME.npy)')
     a = ap.parse_args()
@@ -215,12 +259,16 @@ if __name__ == '__main__':
     dev = torch.device(a.device)
     s = torch.load(a.ckpt, map_location=dev, weights_only=False)
     cfg = s['cfg']
-    m = Policy(core=cfg['core'], moods=cfg.get('moods', 0), ram=bool(cfg.get('ram_io', 0))).to(dev)
+    m = Policy(core=cfg['core'], moods=cfg.get('moods', 0), ram=bool(cfg.get('ram_io', 0)),
+               style_film=bool(cfg.get('style_film', False))).to(dev)
     m.load_state_dict(s['model'])
     amp = torch.bfloat16 if dev.type == 'cuda' else torch.float32
-    kw = dict(amp_dtype=amp, games=a.games.split(',') if a.games else None, video_dir=a.video_dir, tag=a.tag,
-              greedy=not cfg.get('coverage', 0), dropout=bool(cfg.get('dropout', 1)),
-              allow_skip=bool(cfg.get('coverage', 0)))
+    style_config = cfg.get('play_styles', '')
+    games = a.games.split(',') if a.games else ['kage'] if style_config else None
+    kw = dict(amp_dtype=amp, games=games, video_dir=a.video_dir, tag=a.tag, seed=a.seed,
+              play_styles=style_config, style=a.style, gamma=cfg.get('gamma', 0.995), record_video=not a.no_video,
+              greedy=not a.sample and not cfg.get('coverage', 0), dropout=bool(cfg.get('dropout', 1)),
+              allow_skip=bool(cfg.get('coverage', 0)), fixed_limit=bool(cfg.get('outcome_reward', 0)))
     if a.starts:
         res = []
         for lv in (int(x) for x in a.starts.split(',')):

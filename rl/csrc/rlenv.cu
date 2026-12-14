@@ -35,6 +35,7 @@ struct Env {
     DevMem mem;
     rle::Built<DevMem> e;
     int device = 0;
+    int emulation_lanes = 32;
     // one stream per game so the 12 games' kernels run at the same time (each alone fills only a few SMs)
     std::vector<cudaStream_t> streams;
     std::vector<cudaEvent_t> done_ev;
@@ -83,7 +84,17 @@ __global__ void RLE_EMU_BOUNDS k_reset_frame(const __grid_constant__ rle::GameCt
     RLE_IDX rle::ph_reset_frame<Mode>(gg, cc, e);
 }
 __global__ void __launch_bounds__(kThreads) k_reset_finish(const __grid_constant__ rle::GameCtx g, const __grid_constant__ rle::Common c) {
-    RLE_IDX rle::ph_reset_finish_controls(gg, cc, e);
+    RLE_IDX rle::ph_reset_finish_controls<false>(gg, cc, e);
+}
+
+// Export after reset so terminated rows expose the next observation, like their rendered frames.
+// Threads in a block read and write bytes from the same console instead of striding across console rows.
+__global__ void k_export_ram(const __grid_constant__ rle::GameCtx g, const __grid_constant__ rle::Common c) {
+    const std::size_t e = g.e0 + blockIdx.x;
+    const std::uint8_t* ram = g.b.cpu.ram + e * nesle::cuda::kCpuRamBytes;
+    std::uint8_t* out = c.ram_out + (g.offset + e) * c.ram_n;
+    for (int k = threadIdx.x; k < c.ram_n; k += blockDim.x)
+        out[k] = ram[c.ram_addr[k] & 0x7FF];
 }
 
 // Level-start saves after a decision: one block per slot of the game.
@@ -142,13 +153,15 @@ __global__ void k_unpack6(const std::uint8_t* src, std::uint8_t* dst, std::size_
 }
 
 // Phase sequence of one game on its stream.
-void game_phases(const rle::GameCtx& g, bool start, const rle::Common& c, cudaStream_t s) {
+void game_phases(const rle::GameCtx& g, bool start, const rle::Common& c, cudaStream_t s, int lanes) {
+    // Fewer consoles in a warp can reduce divergence in the instruction interpreter.
+    const int emu_blocks = (g.e1 - g.e0 + lanes - 1) / lanes;
     const int blocks = (g.e1 - g.e0 + kThreads - 1) / kThreads;
 #define RLE_MODE(KERNEL, ...)                                                                              \
     do {                                                                                                   \
-        if (g.bank_mode == 0) KERNEL<nesle::cuda::kBankModeNrom><<<blocks, kThreads, 0, s>>>(__VA_ARGS__); \
-        else if (g.bank_mode == 2) KERNEL<nesle::cuda::kBankModePaged><<<blocks, kThreads, 0, s>>>(__VA_ARGS__); \
-        else KERNEL<nesle::cuda::kBankModeBanked><<<blocks, kThreads, 0, s>>>(__VA_ARGS__);                \
+        if (g.bank_mode == 0) KERNEL<nesle::cuda::kBankModeNrom><<<emu_blocks, lanes, 0, s>>>(__VA_ARGS__); \
+        else if (g.bank_mode == 2) KERNEL<nesle::cuda::kBankModePaged><<<emu_blocks, lanes, 0, s>>>(__VA_ARGS__); \
+        else KERNEL<nesle::cuda::kBankModeBanked><<<emu_blocks, lanes, 0, s>>>(__VA_ARGS__);                \
     } while (0)
     if (start) {
         k_reset_state<<<blocks, kThreads, 0, s>>>(g, c);
@@ -166,6 +179,8 @@ void game_phases(const rle::GameCtx& g, bool start, const rle::Common& c, cudaSt
         k_render<<<blocks, kThreads, 0, s>>>(g, c, f, 1);
     }
     k_reset_finish<<<blocks, kThreads, 0, s>>>(g, c);
+    if (c.ram_n > 0)
+        k_export_ram<<<g.e1 - g.e0, c.ram_n <= 32 ? 32 : 128, 0, s>>>(g, c);
 #undef RLE_MODE
 }
 
@@ -174,7 +189,7 @@ int launch_all(Env& env, bool start, cudaStream_t s) {
     if (cudaEventRecord(env.start_ev, s) != cudaSuccess) return check("event");
     for (std::size_t gi = 0; gi < env.e.games.size(); ++gi) {
         cudaStreamWaitEvent(env.streams[gi], env.start_ev, 0);
-        game_phases(env.e.games[gi], start, env.e.common, env.streams[gi]);
+        game_phases(env.e.games[gi], start, env.e.common, env.streams[gi], env.emulation_lanes);
         cudaEventRecord(env.done_ev[gi], env.streams[gi]);
         cudaStreamWaitEvent(s, env.done_ev[gi], 0);
     }
@@ -218,6 +233,7 @@ void* rlenv_create(int ngames, const int* game_ids, const std::uint8_t* const* r
 
 int rlenv_num_envs(void* h) { return static_cast<Env*>(h)->e.total; }
 void rlenv_set_episode_level_end(void* h, int level) { static_cast<Env*>(h)->e.common.episode_level_end = level; }
+void rlenv_set_episode_limit(void* h, int decisions) { static_cast<Env*>(h)->e.common.episode_limit = decisions; }
 
 void rlenv_bind(void* h, const std::int16_t* actions, std::uint8_t* obs, std::uint8_t* emph, float* reward,
                 std::uint8_t* done, std::uint8_t* masks, std::uint8_t* timeline, std::uint8_t* pads,
@@ -236,6 +252,15 @@ void rlenv_bind_obs(void* h, std::uint8_t* obs, std::uint8_t* emph) {
 }
 
 // Settings (pointers, flags) go to the kernels as launch parameters, so every launch sees the current binding.
+int rlenv_set_emulation_lanes(void* h, int lanes) {
+    if (!h || lanes < 1 || lanes > 32 || (lanes & (lanes - 1))) {
+        g_error = "emulation lanes must be a power of two from 1 through 32";
+        return -1;
+    }
+    static_cast<Env*>(h)->emulation_lanes = lanes;
+    return 0;
+}
+
 int rlenv_start(void* h, void* stream) {
     return launch_all(*static_cast<Env*>(h), true, static_cast<cudaStream_t>(stream));
 }
@@ -250,7 +275,7 @@ int rlenv_step_game(void* h, int gi, std::uint8_t* obs, std::uint8_t* emph, void
     rle::Common c = env.e.common;
     c.obs = obs;
     c.emph = emph;
-    game_phases(env.e.games[static_cast<std::size_t>(gi)], false, c, static_cast<cudaStream_t>(stream));
+    game_phases(env.e.games[static_cast<std::size_t>(gi)], false, c, static_cast<cudaStream_t>(stream), env.emulation_lanes);
     return check("step_game");
 }
 // Envs [start, start + count) of game gi only (same as rlenv_step_game for that range).
@@ -263,7 +288,7 @@ int rlenv_step_range(void* h, int gi, int start, int count, std::uint8_t* obs, s
     g.e0 = start;
     g.e1 = start + count;
     if (start < 0 || count <= 0 || g.e1 > g.n) { g_error = "step_range: bad range"; return 1; }
-    game_phases(g, false, c, static_cast<cudaStream_t>(stream));
+    game_phases(g, false, c, static_cast<cudaStream_t>(stream), env.emulation_lanes);
     return check("step_range");
 }
 

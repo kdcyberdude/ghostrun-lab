@@ -17,11 +17,13 @@ usage: python rl/tests/test_level_starts.py MODEL.pt   (an eval/itN/model.pt tha
 from pathlib import Path
 import sys
 
+import numpy as np
 import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from model import Policy, pack  # noqa: E402
 from rlenv import RlEnv  # noqa: E402
+import slots  # noqa: E402
 
 KW = dict(device='cpu', seed=5, sticky=False, idle_max=0, dropout=False)
 
@@ -51,6 +53,25 @@ def same(a, b, what):
     for k in ('obs', 'emph', 'reward', 'parts', 'done', 'events', 'masks'):
         if not torch.equal(getattr(a, k), getattr(b, k)):
             raise AssertionError(f'{what}: {k} differs')
+
+
+def test_exact_saved_level_skips_idle_frames():
+    env = RlEnv({'kage': 16}, level_cap=4, level_slots=3, **{**KW, 'idle_max': 30})
+    slots.save_boot_entrance(env, 0, slot=1)
+    env.set_restore_exact()
+    env.set_episode_limit(1)
+    env.set_level_plan(0, 1.0, np.array([0, 1, 0, 0], dtype=np.float64))
+    env.start()
+    env.actions.zero_()
+    env.step()
+    assert env.done.all()
+    assert (env.info[:, 6] == 0).all()
+
+    env.set_level_plan(0, 0.0)
+    env.start()
+    env.step()
+    assert env.done.all()
+    assert (env.info[:, 6] > 0).any()
 
 
 def main(model_path):

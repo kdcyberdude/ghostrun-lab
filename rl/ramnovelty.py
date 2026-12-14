@@ -86,14 +86,14 @@ class RamNovelty:
             self.paid.index_add_(0, b, pay * self.coef)    # per byte, before the cap (for the log only)
         return out
 
-    def apply(self, b_ram, b_done, place_fn, learner):
-        """A whole rollout: b_ram [T+1, N, 2048], b_done [T, N], place_fn(ram [N, 2048]) -> [N] place keys,
+    def apply(self, b_ram, b_done, place, learner):
+        """A whole rollout: b_ram [T+1, N, 2048], b_done [T, N], place keys [T+1, N] or a function of RAM,
         learner [N] bool -> rewards [T, N]."""
         T = b_done.shape[0]
         out = torch.zeros(T, b_ram.shape[1], device=self.dev)
         for t in range(0, T, CHUNK):
             e = min(T, t + CHUNK)
-            p = torch.stack([place_fn(b_ram[k]) for k in range(t, e + 1)])
+            p = torch.stack([place(b_ram[k]) for k in range(t, e + 1)]) if callable(place) else place[t:e + 1]
             ok = learner[None] & ~b_done[t:e].bool() & (p[1:] >= 0)
             out[t:e] = self.step(b_ram[t:e], b_ram[t + 1:e + 1], p[:-1], ok)
         return out

@@ -8,8 +8,8 @@ $0044 continues (NOT lives, stays 5 after a death), $00D1 pause flag (16 while p
 $0610/$0620, $0630/$0640 player world x/y (fixed point /16); $0022/$0023, $0024/$0025 camera x/y
 $06A1 player state (8 = pit fall / checkpoint reposition, costs health only)
 Slot 8 object: $0708 kind, $0798 selector, $07F8 HP, $0758 phase; a boss is (stage, kind, selector), table BOSSES
-Victory: game_info's one-frame native ending signature (stage 0, mode $6B, $AE=$FF, kind $88, sel $4F, HP 0,
-phase $10, health > 0)
+Victory: native ending signature (stage 0, mode $6B or $6C, $AE=$FF, kind $88, sel $4F, HP 0,
+phase $10, health > 0). $6C keeps the signature visible across four-frame decisions.
 
 Progress (PROGRESS_UNIT = 1000 = one whole stage; route stages 0..1000, boss rooms 0..1000 by boss damage,
 stages 0 and 14 = route 0..500 then boss 500..1000):
@@ -24,7 +24,7 @@ Verification (reports/reward10/kage/summary.json):
     offset); the native route replays exactly through stages 0..6 in stable_retro and diverges inside stage 7
     (y differs at frame 22899: an emulator difference, not a reward issue).
   - Signals over the native full-game trace (RAM fields rebuilt per frame): levels 1..14 fire once each in order,
-    every stage reaches progress 1000, won fires exactly once at the native ending frame 96840.
+    every stage reaches progress 1000, and the first won frame is 96840.
     (Consistency check only: the routes were derived from this same trace.)
   - deaths: dying = health 0; game_over = health 0 and mode left 0 (death animation over) ~36 decisions later,
     followed by the CONTINUE/END screen; 12/12 random episodes (reports/reward10/kage).
@@ -64,7 +64,7 @@ INFO = dict(
     game_over='the first death (no lives: GAME OVER / CONTINUE)',
     health='health bar (16)',
     score=None,
-    win="the game's ending (one-frame ending signature)",
+    win="the game's ending (transition or initial ending phase)",
     win_status='provisional',
     limits=[
         'routes of stages 7-14 and the win come from the native-emulator replay only',
@@ -163,7 +163,7 @@ class Reader:
             if int(r[0x708]) == kind and int(r[0x798]) == sel:
                 boss_dmg = (mx - min(mx, int(r[0x7F8]))) / mx
                 progress = route_w + (1000.0 - route_w) * boss_dmg
-        won = (stage == 0 and mode == 0x6B and r[0xAE] == 0xFF and r[0x708] == 0x88 and r[0x798] == 0x4F
+        won = (stage == 0 and mode in (0x6B, 0x6C) and r[0xAE] == 0xFF and r[0x708] == 0x88 and r[0x798] == 0x4F
                and r[0x7F8] == 0 and r[0x758] == 0x10 and hp > 0)
         return Signals(
             in_play=bool(play and hp > 0 and r[0xD1] == 0),

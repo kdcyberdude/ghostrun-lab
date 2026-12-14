@@ -2,8 +2,10 @@
 
 usage: python -m pytest rl/tests/test_routes.py
 """
+import json
 from pathlib import Path
 import sys
+from types import SimpleNamespace
 
 import numpy as np
 
@@ -35,6 +37,23 @@ def test_layout():
     assert r.level_of[8] == 2 and r.level_of[17] == 2 and r.level_of[18] == 5 and r.level_of[21] == -1
     assert r.slot(2, 0) == 2 and r.slot(2, 1) == 8 and r.slot(2, 10) == 17
     assert r.p[2] == 11 and r.p[5] == 4 and r.p[0] == 1       # nothing solved yet
+
+
+def test_exact_restore_requires_exact_route_metadata(tmp_path, monkeypatch):
+    layout = dict(stride=32, key_cap=0, st=16)
+    env = SimpleNamespace(level_slots=L, level_layout=lambda _: layout)
+    monkeypatch.setattr(R.slotlib, 'write', lambda *_: None)
+    states = {key: np.zeros((1, size), np.uint8) for key, size in R.slotlib.sizes(layout).items()}
+
+    def save(level, **metadata):
+        np.savez(tmp_path / f'L{level}.npz', steps=[8], meta=json.dumps(dict(layout=layout, **metadata)), **states)
+
+    save(2, exact_restore=True)
+    assert Routes.from_dir(env, 0, tmp_path, 32).exact_restore
+    save(5)
+    assert not Routes.from_dir(env, 0, tmp_path, 32).exact_restore
+    save(5, exact_restore=True)
+    assert Routes.from_dir(env, 0, tmp_path, 32).exact_restore
 
 
 def test_weights_start_at_the_end_of_the_route():
@@ -123,9 +142,24 @@ def test_power_on_episodes_are_ignored_and_state_round_trips():
     q.load_state_dict(r.state_dict())
     assert q.p[2] == 6 and q.seen[0, 17] == 1
     assert q.report()[2]['rates'][-1] == [1.0, 100]         # per route state: episodes, clear %
-    other = Routes(L, L + 32, {2: 12, 5: 3})                # level 2's route was replaced: its curriculum restarts
+    r.add(np.array([r.slot(5, 1), r.slot(5, 2)]), np.array([True, False]), np.array([30, 70]))
+    other = Routes(L, L + 40, {2: 12, 5: 3})                # level 2's route was replaced: its curriculum restarts
     other.load_state_dict(r.state_dict())
     assert other.p[2] == 13 and other.seen[0, 17] == 0 and other.p[5] == 4
+    assert other.seen[:, other.slot(5, 1)].tolist() == [1, 1, 30]
+    assert other.seen[:, other.slot(5, 2)].tolist() == [1, 0, 70]
+    assert other.seen[:, other.slot(5, 3)].tolist() == [0, 0, 0]
+
+
+def test_a_replaced_route_with_the_same_number_of_states_starts_over():
+    r, q = make(), make()
+    r.route_ids = {2: 'old', 5: 'same'}
+    q.route_ids = {2: 'new', 5: 'same'}
+    r.p[2], r.p[5] = 6, 2
+    r.add(np.array([r.slot(2, 10), r.slot(5, 3)]), np.array([True, True]))
+    q.load_state_dict(r.state_dict())
+    assert q.p[2] == 11 and q.report()[2]['rates'][-1] == [0, 0]
+    assert q.p[5] == 2 and q.report()[5]['rates'][-1] == [1, 100]
 
 
 def test_first_version_checkpoint_loads():
@@ -149,3 +183,20 @@ def test_weights_are_shares_of_playing_time():
         without.add(np.array([2] * 50 + [5] * 50), np.zeros(100, bool))
     w = without.weights([2, 5])
     assert abs(w[2] / w[5] - 1.0) < 1e-6
+
+
+def test_saved_restart_probability_targets_decision_time_across_resumes():
+    r = Routes(L, L + 32, {})
+    r.add(np.array([2, 2]), np.array([False, False]), np.array([100, 150]))
+    weights = r.weights([2])
+    probability = r.restart_probability(weights, .75, 20_000)
+    saved_time = probability * 125
+    power_on_time = (1 - probability) * 20_000
+    assert np.isclose(saved_time / (saved_time + power_on_time), .75)
+
+    r.add(np.array([-1]), np.array([True]), np.array([500]))
+    restored = Routes(L, L + 32, {})
+    restored.load_state_dict(r.state_dict())
+    probability = restored.restart_probability(weights, .75, 20_000)
+    boot_length = (500 + 20_000) / 2
+    assert np.isclose(probability, .75 * boot_length / (.75 * boot_length + .25 * 125))

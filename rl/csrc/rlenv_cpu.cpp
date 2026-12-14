@@ -77,6 +77,7 @@ void rlenv_bind(void* h, const std::int16_t* actions, std::uint8_t* obs, std::ui
 
 void rlenv_set_no_render(void* h, int v) { static_cast<Env*>(h)->e.common.no_render = v; }
 void rlenv_set_episode_level_end(void* h, int level) { static_cast<Env*>(h)->e.common.episode_level_end = level; }
+void rlenv_set_episode_limit(void* h, int decisions) { static_cast<Env*>(h)->e.common.episode_limit = decisions; }
 
 void rlenv_bind_parts(void* h, float* parts) { static_cast<Env*>(h)->e.common.parts = parts; }
 

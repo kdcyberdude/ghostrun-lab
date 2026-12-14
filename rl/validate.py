@@ -3,9 +3,8 @@ randomness (explorers, held random moves, mid-level starts, curriculum weights)?
 from its policy as in training and test plays; no exploration; fixed seeds, so two models face the same games.
 
 Two tests:
-  levels  about P games per saved level start (SMB: 1-2 .. 8-4, the run's level-start archive), ONE LIFE each: a game
-          passes if Mario reaches another level (the next one, or a warp) before his first death; a death, a stall,
-          the end of the game or `cap` decisions = fail.
+  levels  about P games per saved level start (SMB: 1-2 .. 8-4, the run's level-start archive), ONE LIFE each:
+          advancing to another level or a native clear/win passes; death, stall, and the decision cap fail.
   full    F games from power-on (1-1), 3 lives, to the end: furthest level reached and how many won.
 Writes OUT/itN.json and appends one line to OUT/history.jsonl.
 usage: python rl/validate.py RUN [--model RUN/eval/itN/model.pt (default: newest)] [--per-level 32] [--full 32]
@@ -24,7 +23,7 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from model import Policy, pack  # noqa: E402
-from rlenv import RlEnv, END_NAMES  # noqa: E402
+from rlenv import RlEnv, END_NAMES, PART_NAMES  # noqa: E402
 import slots as slotlib  # noqa: E402
 from evaluate import Mp4Writer, PAL, STRIP_H, pad_strip  # noqa: E402
 
@@ -36,7 +35,7 @@ def name(lv):
 
 
 @torch.no_grad()
-def play(model, dev, env, cap, one_life, seed, vdir=None, tag=''):
+def play(model, dev, env, cap, one_life, seed, vdir=None, tag='', detailed=False):
     """Plays every env of `env` (already started) until its stop rule -> per env: start level, passed, end, furthest
     level, decisions. vdir: also a video (1x, H.264) of the first game from each start: TAG_from_W-L.mp4."""
     n = env.n
@@ -50,9 +49,16 @@ def play(model, dev, env, cap, one_life, seed, vdir=None, tag=''):
     passed = np.zeros(n, bool)
     end = np.array(['running'] * n, dtype=object)
     dec = np.zeros(n, np.int64)
+    if detailed:
+        rewards = np.zeros(n)
+        components = np.zeros((n, len(PART_NAMES)))
+        start_progress = np.full(n, -np.inf)
+        visited = [[] for _ in range(n)]
     rec = {}                                 # env -> video writer (one game per start level)
+    cuda = dev.type == 'cuda'
+    amp_dtype = torch.float16 if cuda and torch.cuda.get_device_capability(dev)[0] < 8 else torch.bfloat16
     for t in range(cap):
-        with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=dev.type == 'cuda'):
+        with torch.autocast(dev.type, dtype=amp_dtype, enabled=cuda):
             z = model.encode(env.obs.to(dev), env.emph.to(dev), env.timeline.to(dev), prev, None,
                              env.ram.to(dev) if use_ram else None)
         h = model.gru(z.float(), h)
@@ -67,6 +73,14 @@ def play(model, dev, env, cap, one_life, seed, vdir=None, tag=''):
         dec[alive] += 1
         new = (first < 0) & (lv >= 0) & alive & ~done
         first = np.where(new, lv, first)
+        if detailed:
+            rewards[alive] += env.reward.cpu().numpy()[alive]
+            components[alive] += env.parts.cpu().numpy()[alive]
+            progress = env.progress_now.cpu().numpy()
+            advancing = alive & ~done & (lv == first) & np.isfinite(progress)
+            start_progress[advancing] = np.maximum(start_progress[advancing], progress[advancing])
+            for i in np.flatnonzero(alive & ~done & (lv >= 0) & (lv > best)):
+                visited[i].append(int(lv[i]))
         if vdir is not None:
             taken = {int(first[i]) for i in rec}
             for i in np.flatnonzero(new):
@@ -81,9 +95,10 @@ def play(model, dev, env, cap, one_life, seed, vdir=None, tag=''):
         best = np.where(alive & ~done & (lv >= 0), np.maximum(best, lv), best)
         if one_life:
             moved = alive & ~done & (lv >= 0) & (first >= 0) & (lv != first)
-            passed |= moved
+            cleared = alive & done & np.isin(info[:, 2], (2, 6))
+            passed |= moved | cleared
             end[moved] = 'passed'
-            end[alive & ~moved & death] = 'death'
+            end[alive & ~moved & ~cleared & death] = 'death'
             stop = moved | death | done
         else:
             stop = done
@@ -96,8 +111,42 @@ def play(model, dev, env, cap, one_life, seed, vdir=None, tag=''):
     end[alive] = 'cap'
     for wr in rec.values():
         wr.close()
-    return [dict(start=int(first[i]), passed=bool(passed[i]), end=str(end[i]), best=int(best[i]), decisions=int(dec[i]))
+    rows = [dict(start=int(first[i]), passed=bool(passed[i]), end=str(end[i]), best=int(best[i]), decisions=int(dec[i]))
             for i in range(n)]
+    if detailed:
+        for i, row in enumerate(rows):
+            row.update(reward=float(rewards[i]), reward_parts=dict(zip(PART_NAMES, components[i].tolist())),
+                       start_progress=float(start_progress[i]) if np.isfinite(start_progress[i]) else None,
+                       visited_levels=visited[i])
+    return rows
+
+
+def play_stage_starts(model, dev, game, archive, per_level, steps, seed, *, dropout=True, allow_skip=False,
+                      vdir=None, tag='', fixed_limit=False, restore_exact=False):
+    """Evaluate the same saved entrances with a fixed seed and the policy's own actions."""
+    if not archive.exists():
+        return []
+    kw = dict(device='cpu', sticky=False, idle_max=0, dropout=dropout, level_cap=LC)
+    probe = RlEnv({game: 1}, **kw)
+    slotlib.load_entrances(probe, 0, archive)
+    saved = sorted(lv for lv in probe.saved_levels()[game] if lv > 0)
+    del probe
+    if not saved:
+        return []
+    env = RlEnv({game: per_level * len(saved)}, seed=seed, **kw)
+    if fixed_limit:
+        env.set_episode_limit(steps)
+    if restore_exact:
+        env.set_restore_exact()
+    env.set_allow_skip(allow_skip)
+    slotlib.load_entrances(env, 0, archive)
+    w = np.zeros(LC)
+    w[saved] = 1.0 / len(saved)
+    env.set_level_plan(0, 1.0, w)
+    if getattr(model, 'ram', False):
+        env.bind_ram(range(2048))
+    env.start()
+    return play(model, dev, env, steps, True, seed, vdir, tag, detailed=True)
 
 
 def main():
@@ -130,35 +179,23 @@ def main():
     t0 = time.time()
     kw = dict(device='cpu', sticky=False, idle_max=0, dropout=bool(cfg.get('dropout', 1)), level_cap=LC)
 
-    # levels: P games per saved level, one life (every game starts at a saved level start)
-    probe = RlEnv({game: 1}, **kw)
-    slotlib.load_entrances(probe, 0, str(arch))
-    saved = sorted(lv for lv in probe.saved_levels().get(game, {}) if lv > 0)
-    del probe
-    # all levels in one batch: every game starts at a saved level drawn uniformly (fixed seed: the same games for
-    # every model), about P per level
-    env = RlEnv({game: a.per_level * len(saved)}, seed=a.seed, **kw)
-    env.set_allow_skip(True)
-    slotlib.load_entrances(env, 0, str(arch))
-    w = np.zeros(LC)
-    w[saved] = 1.0 / len(saved)
-    env.set_level_plan(0, 1.0, w)
-    env.bind_ram(range(2048))
-    env.start()
     tag = f"it{s.get('it', 0):06d}"
     vd = None
     if a.videos:
         vd = Path(a.videos) / tag
         vd.mkdir(parents=True, exist_ok=True)
-    rows = play(m, dev, env, a.level_cap, True, a.seed, vd, tag)
-    del env
+    rows = play_stage_starts(m, dev, game, arch, a.per_level, a.level_cap, a.seed,
+                             dropout=kw['dropout'], allow_skip=True, vdir=vd, tag=tag,
+                             fixed_limit=bool(cfg.get('outcome_reward', 0)))
     t1 = time.time()
     # full games from power-on, 3 lives
     env = RlEnv({game: a.full}, seed=a.seed, **kw)
+    if cfg.get('outcome_reward'):
+        env.set_episode_limit(a.full_cap)
     env.set_allow_skip(True)
     env.bind_ram(range(2048))
     env.start()
-    full = play(m, dev, env, a.full_cap, False, a.seed, vd, tag + '_full')
+    full = play(m, dev, env, a.full_cap, False, a.seed, vd, tag + '_full', detailed=True)
     del env
     per = {}
     for r in rows:

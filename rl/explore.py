@@ -192,7 +192,8 @@ def game_cells(env, game):
         stage, mode, hp = r[:, 0], r[:, 1], r[:, 2]
         x, y = ((r[:, 4] << 8) | r[:, 3]) >> 9, ((r[:, 6] << 8) | r[:, 5]) >> 9     # 32 px
         ok = (mode == 0) & (hp > 0) & (stage < 15)
-        key = ((((stage * 256 + x) * 256 + y) * 4 + hp // 4) * 256 + r[:, 7])
+        # HP 16 occupies bucket 4. A radix of 4 aliases it with bucket 0 in the next row.
+        key = ((((stage * 256 + x) * 256 + y) * 5 + hp // 4) * 256 + r[:, 7])
         return torch.where(ok, key, -1), torch.where(ok, stage, -1)
     lv = env.level_now.long()
     p = env.progress_now
@@ -281,7 +282,9 @@ def explore_game(env, game, seconds, target, explore_steps=64, change=0.1, seed=
         env.actions.copy_(a)
         hist[ar, since.clamp(max=HIST - 1)] = a
         cell, clv = game_cells(env, game)
-        env.kill.copy_(((age >= lim) & (cell >= 0)).to(torch.uint8))
+        # A transition can outlast the normal restart window. Never accept a route
+        # whose last link has run past the recorded buttons.
+        env.kill.copy_((((age >= lim) & (cell >= 0)) | (since >= HIST)).to(torch.uint8))
         env.step()
         it += 1
         since += 1
@@ -291,7 +294,7 @@ def explore_game(env, game, seconds, target, explore_steps=64, change=0.1, seed=
         lim = torch.where(done, limits(N), lim)
         end = env.info[:, 2]
         cell, clv = game_cells(env, game)
-        reached = (~done & (clv >= target)) | (done & (end == END_WON))
+        reached = ((~done & (clv >= target)) | (done & (end == END_WON))) & (since <= HIST)
         if reached.any():
             i = int(reached.nonzero()[0])
             goal = dict(console=i, last=int(last[i]), tail=hist[i, :int(since[i])].clone(), won=bool(done[i]),
@@ -375,8 +378,8 @@ def main_whole_game(a):
     """--whole-game: search from power-on, save the route (buttons + states) and the power-on state."""
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
-    env = RlEnv({a.game: a.envs}, device='cuda', seed=a.seed, sticky=False, idle_max=0, dropout=False,
-                level_cap=64 + a.archive, level_slots=64)
+    env = RlEnv({a.game: a.envs}, device=a.device, seed=a.seed, sticky=False, idle_max=0, dropout=False,
+                level_cap=64 + a.archive, level_slots=64, pictures=False)
     env.set_attempts(a.attempt_limit, kill=True)
     env.set_attempt_through(True)
     env.set_restore_exact(True)
@@ -396,15 +399,18 @@ def main_whole_game(a):
                states={k: v[:0] for k, v in boot.items()})
     start_level = 0
     if a.resume:
-        # go on from the end of a saved route: its last state becomes slot 0 (an exact restore), so the replay is its
-        # buttons, then the new ones
+        # The last saved state becomes slot 0. A completed route can contain
+        # additional buttons after that state, so cut the prefix at the restore point.
         r = np.load(a.resume)
         assert len(r['levels']), 'the route to resume has no states'
         boot = {k: r[f'boot_{k}'] for k in slotlib.FIELDS}
         slotlib.write(env, 0, [0], {k: r[f'state_{k}'][-1:] for k in slotlib.FIELDS})
         start_level = int(r['levels'][-1])
         assert json.loads(str(r['meta'])).get('exact_restore'), 'only routes found with exact restores can be resumed'
-        pre = dict(buttons=r['buttons'], steps=r['steps'],
+        steps, buttons = r['steps'], r['buttons']
+        restored_at = int(steps[-1])
+        assert 0 <= restored_at <= len(buttons), 'the last saved state is outside the recorded buttons'
+        pre = dict(buttons=buttons[:restored_at], steps=steps,
                    levels=r['levels'], states={k: r[f'state_{k}'] for k in slotlib.FIELDS})
 
     def save(route, final=False):
@@ -433,6 +439,7 @@ def main():
     ap.add_argument('--levels', default='', help='comma-separated level indices (default: every saved entrance)')
     ap.add_argument('--out', required=True)
     ap.add_argument('--game', default='smb')
+    ap.add_argument('--device', choices=('cpu', 'cuda'), default='cuda')
     ap.add_argument('--envs', type=int, default=32768)
     ap.add_argument('--archive', type=int, default=100000, help='archive states, all levels together')
     ap.add_argument('--seconds', type=float, default=1800, help='search time')
@@ -446,7 +453,7 @@ def main():
     assert a.entrances, '--entrances is needed (or --whole-game)'
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
-    env = RlEnv({a.game: a.envs}, device='cuda', seed=a.seed, sticky=False, idle_max=0, dropout=False,
+    env = RlEnv({a.game: a.envs}, device=a.device, seed=a.seed, sticky=False, idle_max=0, dropout=False,
                 level_cap=64 + a.archive, level_slots=64)
     env.set_attempts(a.attempt_limit, kill=True)
     env.bind_cells(32)
